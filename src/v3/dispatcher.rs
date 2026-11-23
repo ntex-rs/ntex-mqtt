@@ -639,7 +639,7 @@ mod tests {
     /// STATEMENT: A new publication cannot reuse a packet identifier while its first delivery is pending.
     ///
     /// HOW:
-    /// - Poll a slow `QoS 1` publication once, then submit another nonduplicate publication with the same identifier.
+    /// - Poll a slow `QoS 1` publication once, then submit another non-duplicate publication with the same identifier.
     /// - Assert dispatch returns the publish identifier-in-use specification violation.
     #[ntex::test]
     async fn test_dup_packet_id() {

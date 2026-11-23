@@ -1354,7 +1354,7 @@ mod tests {
     /// STATEMENT: A failing service readiness check is not retried during shutdown and buffered output is flushed.
     ///
     /// HOW:
-    /// - Use a counting service that fails readiness and prequeue output while peer writes are blocked.
+    /// - Use a counting service that fails readiness and pre-queue output while peer writes are blocked.
     /// - Allow writes, verify the output and write-side closure, close the peer, and verify readiness failed exactly once.
     #[ntex::test]
     async fn test_err_in_service_ready() {

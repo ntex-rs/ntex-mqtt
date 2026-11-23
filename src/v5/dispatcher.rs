@@ -984,7 +984,7 @@ mod tests {
             }
         );
 
-        // add topic aliase
+        // add topic alias
         let mut pkt = codec::Publish {
             packet_id: NonZeroU16::new(1),
             topic: ByteString::from_static("test"),
@@ -1065,7 +1065,7 @@ mod tests {
     /// HOW:
     /// - Toggle shared and wildcard availability and submit shared, wildcard, and plain filters.
     /// - Check allowed requests receive acknowledgements and prohibited subscribes return the matching reason and message.
-    /// - Verify unsubscribes and plain nonshared filters remain accepted.
+    /// - Verify unsubscribes and plain non-shared filters remain accepted.
     #[ntex::test]
     async fn test_subscription_availability() {
         for available in [true, false] {

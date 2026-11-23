@@ -572,7 +572,7 @@ mod tests {
     /// STATEMENT: Shared-subscription parsing exposes its group and agrees with incoming-filter syntax checks.
     ///
     /// HOW:
-    /// - Check group extraction, nonshared lookalikes, and shared-filter display output.
+    /// - Check group extraction, non-shared lookalikes, and shared-filter display output.
     /// - Compare parsing success against combined ordinary and shared syntax checks for valid and invalid filters.
     #[test]
     fn test_shared_subscription() {

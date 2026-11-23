@@ -72,7 +72,7 @@ fn http_server<F: Filter>(
         Ok::<_, io::Error>(Response::NotFound().body("Use WebSocket proto"))
     })
     // websocket handler, we need to verify websocket handshake
-    // and then switch to websokets streaming
+    // and then switch to WebSocket streaming
     .h1_control(async move |msg: h1::Control<_, _>| {
         let ack = match msg {
             h1::Control::Upgrade(ctl) => {

@@ -358,7 +358,7 @@ where
                 if pkt.session_expiry_interval_secs.is_some() {
                     Err(SpecViolation::Disconnect_3_14_2_21.into())
                 } else {
-                    // dont send disconnect if we received one and close connection
+                    // don't send disconnect if we received one and close connection
                     self.inner.sink.is_disconnect_sent();
                     self.inner.sink.close(None);
                     self.inner
