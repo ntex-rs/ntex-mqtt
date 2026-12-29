@@ -29,6 +29,10 @@
   the limit was always 16. The default is 0, set `topic_alias_max` if the server
   uses topic aliases [MQTT-3.3.2-10]
 
+* v5: `MqttSink` does not exceed the peer's `topic_alias_max`, the peer closed the
+  connection. A larger alias is removed if the topic is present, otherwise sending
+  fails with the new `EncodeError::OverMaxTopicAlias` [MQTT-3.3.2-9, MQTT-3.3.2-11]
+
 ## [10.0.2] - 2026-11-17
 
 * Decode input received together with a keep-alive or frame-read timer expiry before

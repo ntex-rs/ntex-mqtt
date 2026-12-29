@@ -52,6 +52,8 @@ pub struct MqttShared {
     receive_max: Cell<u16>,
     /// Largest topic alias accepted on incoming publishes; zero disables aliases.
     topic_alias_max: Cell<u16>,
+    /// Largest topic alias the peer accepts; zero if it does not accept aliases.
+    peer_topic_alias_max: Cell<u16>,
     /// Last generated packet identifier; reset to zero after allocating `u16::MAX`.
     inflight_idx: Cell<u16>,
     /// Acknowledgment tracking for this connection.
@@ -148,6 +150,7 @@ impl MqttShared {
             send_queue: RefCell::default(),
             receive_max: Cell::new(0),
             topic_alias_max: Cell::new(0),
+            peer_topic_alias_max: Cell::new(0),
             inflight_idx: Cell::new(0),
             flags: Cell::new(Flags::QOS_ATLEAST),
             payload: PayloadSource::default(),
@@ -203,6 +206,11 @@ impl MqttShared {
     /// Sets the largest incoming topic alias; zero disables topic aliases.
     pub(super) fn set_topic_alias_max(&self, val: u16) {
         self.topic_alias_max.set(val);
+    }
+
+    /// Sets the largest outgoing topic alias; zero disables topic aliases.
+    pub(super) fn set_peer_topic_alias_max(&self, val: u16) {
+        self.peer_topic_alias_max.set(val);
     }
 
     /// Sets mutually exclusive flags for the maximum incoming publish quality of service.
@@ -590,12 +598,27 @@ impl MqttShared {
     /// Encodes a publish and opens its stream if the payload follows in chunks.
     ///
     /// Rejects a publish while another stream is open. A failed publish does not open a stream.
+    /// A topic alias above the peer's maximum is removed, or rejected if the topic is empty.
     pub(super) fn encode_publish(
         &self,
-        pkt: Publish,
+        mut pkt: Publish,
         payload: OutgoingPayload,
     ) -> Result<(), error::EncodeError> {
         self.check_streaming()?;
+
+        // [MQTT-3.3.2-9], [MQTT-3.3.2-11]
+        let max = self.peer_topic_alias_max.get();
+        if let Some(alias) = pkt.properties.topic_alias.filter(|id| id.get() > max) {
+            if pkt.topic.is_empty() {
+                return Err(error::EncodeError::OverMaxTopicAlias);
+            }
+            log::trace!(
+                "{}: Topic alias {alias} is over peer's maximum {max}, sending without it",
+                self.tag()
+            );
+            pkt.properties.topic_alias = None;
+        }
+
         let (payload, stream) = match payload {
             OutgoingPayload::Full(payload) => (Some(payload), None),
             OutgoingPayload::Stream(id) => {

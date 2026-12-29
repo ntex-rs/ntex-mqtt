@@ -323,6 +323,7 @@ where
                 if let Some(size) = connect.max_packet_size {
                     shared.codec.set_max_outbound_size(size.get());
                 }
+                shared.set_peer_topic_alias_max(connect.topic_alias_max);
                 if let Err(err) = check_will(&connect) {
                     log::info!("{}: {err}", io.tag());
                     let pkt = Packet::ConnectAck(Box::new(mqtt::ConnectAck {
