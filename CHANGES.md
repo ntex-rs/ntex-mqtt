@@ -1,5 +1,11 @@
 # Changes
 
+## [10.1.0] - unreleased
+
+* v3, v5: Fix a stalled streamed publish keeping the connection open forever. A part
+  of the packet received together with a keep-alive or frame-read timer expiry
+  disabled both timeouts, it is now delivered and the timeout applies
+
 ## [10.0.2] - 2026-11-17
 
 * Decode input received together with a keep-alive or frame-read timer expiry before
