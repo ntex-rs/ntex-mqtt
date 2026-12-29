@@ -852,20 +852,29 @@ impl MqttShared {
     /// Encodes PUBREL and takes the PUBCOMP receiver retained after a successful PUBREC.
     ///
     /// Fails with `SendPacketError::UnexpectedRelease` if this flow has no stored receiver.
+    /// If the reason string or user properties are invalid, returns the encoding error and
+    /// sends PUBREL without them.
     pub(super) fn release_publish(
         &self,
         pkt: codec::PublishAck2,
     ) -> Result<pool::Receiver<Ack>, SendPacketError> {
-        let Some(rx) = self.queues.borrow_mut().rx.remove(&pkt.packet_id) else {
+        let packet_id = pkt.packet_id;
+        let Some(rx) = self.queues.borrow_mut().rx.remove(&packet_id) else {
             return Err(SendPacketError::UnexpectedRelease);
         };
 
-        match self
-            .io
-            .encode(Encoded::Packet(codec::Packet::PublishRelease(pkt)), self)
-        {
+        match self.encode_packet(Packet::PublishRelease(pkt)) {
             Ok(()) => Ok(rx),
-            Err(e) => Err(SendPacketError::Encode(e)),
+            Err(e) => {
+                // PUBREL must be sent for a PUBREC below 0x80 [MQTT-4.3.3-4], the packet id
+                // and send credit are in use until PUBCOMP
+                log::trace!("Release publish without properties, id: {packet_id}, error: {e:?}");
+                let _ = self.encode_packet(Packet::PublishRelease(codec::PublishAck2 {
+                    packet_id,
+                    ..Default::default()
+                }));
+                Err(SendPacketError::Encode(e))
+            }
         }
     }
 }

@@ -14,6 +14,10 @@
   header is sent but before the first chunk. The publish stayed incomplete, later
   publishes failed or waited forever
 
+* v5: Fix lost send credit if the reason string or user properties set on
+  `PublishReceived` are invalid. `PublishRelease` is now sent without them,
+  `release()` still returns the error [MQTT-4.3.3-4]
+
 ## [10.0.2] - 2026-11-17
 
 * Decode input received together with a keep-alive or frame-read timer expiry before
