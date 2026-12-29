@@ -760,7 +760,7 @@ where
         );
 
         // the filter chain pauses reading, the peer is not charged for it
-        if decoded.item.is_none() && self.io.is_filter_paused() {
+        if !item && self.io.is_filter_paused() {
             if self.timers.active != Timer::Write {
                 self.stop_timer();
             }
@@ -842,7 +842,11 @@ where
         };
     }
 
-    /// Handles a read timer expiry, input received together with the expiry wins over it
+    /// Handles a read timer expiry, a complete packet received together with the
+    /// expiry wins over it.
+    ///
+    /// A part of a streamed packet is delivered but does not cancel the expiry,
+    /// otherwise the expired timer is never armed again.
     fn decode_on_timeout(&mut self, cx: &mut Context<'_>) {
         // the buffered input is decoded first, a timer switched for the received
         // input has not expired
@@ -852,10 +856,12 @@ where
                 self.update_timer(&decoded);
                 if let Some(el) = decoded.item {
                     self.call_service(cx, el);
-                } else if self.timers.active == timer
+                }
+                if self.timers.active == timer
                     && let Err(err) = self.handle_timeout()
                 {
-                    self.stop(Control::proto(err));
+                    // an error of the call above is reported first
+                    self.state.set_stop(Control::proto(err));
                 }
             }
             Err(err) => self.stop(Control::proto(MqttProtocolError::Decode(err))),
@@ -2069,6 +2075,113 @@ mod tests {
         );
         ntex_util::spawn(disp);
         (client, state, errs)
+    }
+
+    /// Writes `data` and expires the dispatcher timer in the same task turn. The running
+    /// timer is stopped as after a real expiry, otherwise it fires later.
+    fn write_with_expiry(client: &Io, state: &nio::IoRef, data: &'static str) {
+        client.write(data);
+        state.stop_timer();
+        state.notify_timeout();
+    }
+
+    /// STATEMENT: A part of a streamed packet received together with the keep-alive expiry is
+    /// delivered and does not keep the connection open.
+    ///
+    /// HOW:
+    /// - Record decoded items and protocol errors of a dispatcher with a five-second keep-alive.
+    /// - Write a partial `p` item together with the expiry.
+    /// - Verify the item is delivered first, followed by a single `KeepAliveTimeout`.
+    #[ntex::test]
+    async fn test_keepalive_expiry_with_partial_item() {
+        let (client, server) = Io::create();
+        client.remote_buffer_cap(1024);
+        let events = Rc::new(RefCell::new(Vec::new()));
+        let (items, errs) = (events.clone(), events.clone());
+        let cfg = IoConfig::new().set_keepalive_timeout(Seconds(5));
+        let (disp, state) = Dispatcher::new_debug(
+            nio::Io::new(server, SharedCfg::new("DBG").add(cfg)),
+            ChunkCodec::default(),
+            fn_service(async move |item: Bytes| {
+                items.borrow_mut().push(format!("{item:?}"));
+                Ok::<_, DispatcherError<()>>(None)
+            }),
+            fn_service(async move |msg: Control<()>| {
+                if let Control::Stop(Reason::Protocol(err)) = msg {
+                    errs.borrow_mut().push(format!("{:?}", err.get_ref()));
+                }
+                Ok::<_, ()>(None)
+            }),
+        );
+        ntex_util::spawn(disp);
+        sleep(Millis(50)).await;
+
+        write_with_expiry(&client, &state, "p");
+        assert!(wait_until(|| !state.is_active()).await);
+        assert_eq!(&events.borrow()[..], &["b\"p\"", "KeepAliveTimeout"]);
+    }
+
+    /// STATEMENT: A part of a streamed packet received together with the frame-read expiry
+    /// extends the deadline only if the rate is sufficient, and the extended timer still expires.
+    ///
+    /// HOW:
+    /// - Require more than two bytes per one-second period without a cumulative budget.
+    /// - Expire the timer together with a sufficient `ppp` write and verify the connection stays active.
+    /// - Send nothing more and verify the next period ends with a single `ReadTimeout`.
+    /// - Repeat with an insufficient `p` write and a five-second period, and verify the connection
+    ///   stops without waiting for another period.
+    #[ntex::test]
+    async fn test_read_rate_expiry_with_partial_item() {
+        let (client, state, errs) = chunk_dispatcher(
+            IoConfig::new()
+                .set_keepalive_timeout(Seconds::ZERO)
+                .set_frame_read_rate(Seconds(1), Seconds::ZERO, 2),
+        );
+        client.write("p");
+        sleep(Millis(50)).await;
+        write_with_expiry(&client, &state, "ppp");
+        sleep(Millis(50)).await;
+        assert!(state.is_active());
+
+        sleep(Millis(1000)).await;
+        assert!(wait_until(|| !state.is_active()).await);
+        assert_eq!(&errs.borrow()[..], &[MqttProtocolError::ReadTimeout]);
+
+        let (client, state, errs) = chunk_dispatcher(
+            IoConfig::new()
+                .set_keepalive_timeout(Seconds::ZERO)
+                .set_frame_read_rate(Seconds(5), Seconds::ZERO, 2),
+        );
+        client.write("p");
+        sleep(Millis(50)).await;
+        write_with_expiry(&client, &state, "p");
+        assert!(wait_until(|| !state.is_active()).await);
+        assert_eq!(&errs.borrow()[..], &[MqttProtocolError::ReadTimeout]);
+    }
+
+    /// STATEMENT: Parts of a streamed packet received together with every frame-read expiry
+    /// cannot exceed the cumulative deadline.
+    ///
+    /// HOW:
+    /// - Configure five-second rate periods and a ten-second budget.
+    /// - Expire the timer together with a sufficient `ppp` write and verify the connection stays active.
+    /// - Repeat it and verify the used-up budget stops the connection with a single `ReadTimeout`.
+    #[ntex::test]
+    async fn test_read_rate_max_timeout_with_partial_items() {
+        let (client, state, errs) = chunk_dispatcher(
+            IoConfig::new()
+                .set_keepalive_timeout(Seconds::ZERO)
+                .set_frame_read_rate(Seconds(5), Seconds(10), 2),
+        );
+        client.write("p");
+        sleep(Millis(50)).await;
+        write_with_expiry(&client, &state, "ppp");
+        sleep(Millis(50)).await;
+        assert!(state.is_active());
+
+        write_with_expiry(&client, &state, "ppp");
+        assert!(wait_until(|| !state.is_active()).await);
+        assert_eq!(&errs.borrow()[..], &[MqttProtocolError::ReadTimeout]);
     }
 
     /// STATEMENT: Payload parts do not restart the keep-alive deadline for an incomplete packet.
@@ -4347,5 +4460,58 @@ mod tests {
         gate.block_read(false);
         inner.io.flush(true).await.unwrap();
         assert_eq!(client.read_any().len(), 65_536);
+    }
+
+    /// STATEMENT: A read timer expiring together with a part of a streamed packet during a filter
+    /// pause is suspended without blaming the peer.
+    ///
+    /// HOW:
+    /// - Buffer a partial `p` item, arm keep-alive, and pause reading in the filter.
+    /// - Handle the expiry and verify the item is taken, the timer is stopped, and no stop reason is set.
+    /// - Release the filter and verify the next decode attempt arms keep-alive again.
+    #[ntex::test]
+    async fn test_partial_item_expiry_during_filter_pause() {
+        let gate = GateCtl::default();
+        let (notify, paused) = oneshot::channel();
+        *gate.0.0.on_pause.borrow_mut() = Some(notify);
+        let (client, server) = Io::create();
+        let cfg = SharedCfg::new("DBG").add(IoConfig::new().set_keepalive_timeout(Seconds(30)));
+        let filter_gate = gate.clone();
+        let io = nio::Io::new(server, cfg)
+            .add_filter(GateLayer(gate.clone()))
+            .map_filter(move |filter| GateFilter(filter, filter_gate));
+        let mut dispatcher = Dispatcher::new(
+            IoBoxed::from(io),
+            ChunkCodec::default(),
+            Pipeline::new(
+                (),
+                fn_service(async |_: Bytes| Ok::<_, DispatcherError<()>>(None)),
+            ),
+            Pipeline::new((), fn_service(async |_: Control<()>| Ok::<_, ()>(None))),
+        );
+        let inner = &mut dispatcher.inner;
+        let no_input = || Decoded {
+            item: None,
+            remains: 0,
+            consumed: 0,
+        };
+        inner.update_timer(&no_input());
+        assert_eq!(inner.timers.active, Timer::KeepAlive);
+
+        client.write("p");
+        assert!(wait_until(|| inner.io.with_read_dst(|b| b.len() == 1)).await);
+        gate.block_read(true);
+        timeout(Millis(5_000), paused).await.unwrap().unwrap();
+        assert!(inner.io.is_filter_paused());
+
+        ntex_util::future::lazy(|cx| inner.decode_on_timeout(cx)).await;
+        assert!(inner.io.with_read_dst(|b| b.is_empty()));
+        assert_eq!(inner.timers.active, Timer::Stopped);
+        assert!(inner.state.error.take().is_none());
+
+        gate.block_read(false);
+        assert!(wait_until(|| !inner.io.is_filter_paused()).await);
+        inner.update_timer(&no_input());
+        assert_eq!(inner.timers.active, Timer::KeepAlive);
     }
 }
