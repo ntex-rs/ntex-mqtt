@@ -242,6 +242,9 @@ impl fmt::Debug for MqttSink {
 }
 
 /// Builder for one publish packet, with payload and `QoS` chosen by its send method.
+///
+/// A topic alias above the peer's Topic Alias Maximum is removed if the topic is present.
+/// If the topic is empty, sending fails with [`EncodeError::OverMaxTopicAlias`].
 pub struct PublishBuilder {
     /// Connection state retained for encoding, send credit, and acknowledgement tracking.
     shared: Rc<MqttShared>,

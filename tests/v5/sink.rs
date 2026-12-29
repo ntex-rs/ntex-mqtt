@@ -641,3 +641,146 @@ async fn test_client_sink_api() {
     assert!(!sink.is_ready());
     assert!(!sink.ready().await);
 }
+
+/// STATEMENT: The client sink does not exceed the topic alias maximum from `CONNACK`. A larger
+/// alias is removed if the topic is present, otherwise only that publish fails.
+///
+/// HOW:
+/// - Connect to a server that accepts aliases up to `5` and records received topics and aliases.
+/// - Send aliases `5` and `6` with a topic, then alias `5` without one, and check that the server
+///   gets every topic, but not alias `6`.
+/// - Send alias `6` without a topic using every send method, and expect `OverMaxTopicAlias`.
+/// - Check that send credit is unchanged and the next publish is delivered.
+#[ntex::test]
+async fn test_client_sink_topic_alias_max() {
+    let log = Arc::new(Mutex::new(Vec::new()));
+    let log2 = log.clone();
+
+    let srv = server::TestServerBuilder::new(async move |_| {
+        let log = log2.clone();
+        MqttServer::new(async move |p: Publish| {
+            let alias = p.packet().properties.topic_alias.map(NonZeroU16::get);
+            log.lock()
+                .unwrap()
+                .push((p.publish_topic().to_owned(), alias));
+            Ok::<_, TestError>(p.ack())
+        })
+        .build(connect)
+    })
+    .config(SharedCfg::new("MQTT").add(MqttServiceConfig::new().set_max_topic_alias(5)))
+    .start();
+
+    let client = connect_client(srv.addr()).await;
+    let sink = client.sink();
+    rt::spawn(client.start_default());
+
+    let publish = |topic: &'static str, alias| {
+        sink.publish(topic)
+            .properties(|props| props.topic_alias = Some(pid(alias)))
+    };
+    let payload = Bytes::from_static(b"data");
+
+    for (topic, alias) in [("a", 5), ("b", 6), ("", 5)] {
+        publish(topic, alias)
+            .send_at_least_once(payload.clone())
+            .await
+            .unwrap();
+    }
+
+    let credit = sink.credit();
+    let err = error::SendPacketError::Encode(error::EncodeError::OverMaxTopicAlias);
+
+    let res = publish("", 6).send_at_most_once(payload.clone()).await;
+    assert_eq!(res.unwrap_err(), err);
+    let res = publish("", 6).stream_at_most_once(4).await;
+    assert_eq!(res.err(), Some(err));
+    let res = publish("", 6).send_at_least_once(payload.clone()).await;
+    assert_eq!(res.unwrap_err(), err);
+    let res = publish("", 6).send_at_least_once_no_block(payload.clone());
+    assert_eq!(res.unwrap_err(), err);
+    let res = publish("", 6).send_exactly_once(payload.clone()).await;
+    assert_eq!(res.err(), Some(err));
+    let (fut, stream) = publish("", 6).stream_at_least_once(4);
+    let (res, sent) = join(fut, stream.send(payload.clone())).await;
+    assert_eq!(res.unwrap_err(), err);
+    assert_eq!(sent, Err(error::SendPacketError::StreamingCancelled));
+
+    assert_eq!(sink.credit(), credit);
+    sink.publish("c").send_at_least_once(payload).await.unwrap();
+
+    assert_eq!(
+        *log.lock().unwrap(),
+        [
+            ("a".to_owned(), Some(5)),
+            ("b".to_owned(), None),
+            ("a".to_owned(), Some(5)),
+            ("c".to_owned(), None),
+        ]
+    );
+}
+
+/// STATEMENT: The server sink does not exceed the topic alias maximum from `CONNECT`, so a
+/// received publish with an alias can be forwarded to any client.
+///
+/// HOW:
+/// - Let the server send every received packet back unchanged, then send its alias without a topic.
+/// - Publish topic `a` with alias `1` from raw clients that accept no aliases, and aliases up to `1`.
+/// - Expect the forwarded topic without the alias and `OverMaxTopicAlias` for the first client,
+///   and both publishes with the alias for the second one.
+#[ntex::test]
+async fn test_server_sink_topic_alias_max() {
+    let log = Arc::new(Mutex::new(Vec::new()));
+    let log2 = log.clone();
+
+    let srv = server::test_server(async move |_| {
+        let log = log2.clone();
+        MqttServer::new(async move |con: &Session<St>| {
+            let sink = con.sink().clone();
+            let log = log.clone();
+            Ok::<_, Infallible>(fn_service(async move |p: Publish| {
+                let mut pkt = p.packet().clone();
+                sink.publish_pkt(pkt.clone())
+                    .send_at_most_once(Bytes::new())
+                    .await
+                    .unwrap();
+
+                pkt.topic = ByteString::new();
+                let res = sink.publish_pkt(pkt).send_at_most_once(Bytes::new()).await;
+                log.lock().unwrap().push(res);
+                Ok::<_, TestError>(p.ack())
+            }))
+        })
+        .build(connect)
+    });
+
+    let err = error::SendPacketError::Encode(error::EncodeError::OverMaxTopicAlias);
+    for (max, forwarded, result) in [
+        (0, vec![("a", None)], Err(err)),
+        (1, vec![("a", Some(pid(1))), ("", Some(pid(1)))], Ok(())),
+    ] {
+        let io = srv.connect().await.unwrap();
+        let codec = codec::Codec::default();
+        let mut pkt = codec::Connect::default().client_id("user");
+        pkt.topic_alias_max = max;
+        let res = send_recv(&io, &codec, Encoded::Packet(pkt.into())).await;
+        assert!(matches!(res, Packet::ConnectAck(_)), "{res:?}");
+
+        let mut pkt = pkt_publish_to("a", QoS::AtMostOnce, None);
+        pkt.properties.topic_alias = Some(pid(1));
+        io.send(Encoded::Publish(pkt, None), &codec).await.unwrap();
+
+        for (topic, alias) in forwarded {
+            let Decoded::Publish(pkt, ..) = io.recv(&codec).await.unwrap().unwrap() else {
+                panic!("PUBLISH is expected");
+            };
+            assert_eq!(pkt.topic, topic);
+            assert_eq!(pkt.properties.topic_alias, alias);
+        }
+
+        wait_until(|| !log.lock().unwrap().is_empty()).await;
+        assert_eq!(log.lock().unwrap().pop(), Some(result));
+        // the connection is still open
+        let res = send_recv(&io, &codec, Encoded::Packet(Packet::PingRequest)).await;
+        assert_eq!(res, Packet::PingResponse);
+    }
+}

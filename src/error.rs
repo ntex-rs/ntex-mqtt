@@ -443,6 +443,9 @@ pub enum EncodeError {
     /// Packet is bigger than the Maximum Packet Size advertised by the peer
     #[error("Packet is bigger than peer's Maximum Packet Size")]
     OverMaxPacketSize,
+    /// Topic is empty and its alias is bigger than the Topic Alias Maximum advertised by the peer
+    #[error("Topic alias is bigger than peer's Topic Alias Maximum")]
+    OverMaxTopicAlias,
     /// More payload chunks are sent than declared by the publish packet
     #[error("Streaming payload is bigger than Publish packet definition")]
     OverPublishSize,
