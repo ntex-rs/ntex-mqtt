@@ -1216,7 +1216,7 @@ mod tests {
             Arc::new(Counter(AtomicUsize::new(0))),
             Arc::new(Counter(AtomicUsize::new(0))),
         );
-        let mut fut = Box::pin(srv.call(Msg::Publish(2)));
+        let mut fut = std::pin::pin!(srv.call(Msg::Publish(2)));
         for c in [&c1, &c2] {
             let waker = Waker::from(c.clone());
             let mut cx = Context::from_waker(&waker);

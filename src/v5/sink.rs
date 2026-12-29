@@ -55,11 +55,7 @@ impl MqttSink {
     /// [`EncodeError::ExpectPayload`].
     #[inline]
     pub fn is_ready(&self) -> bool {
-        if self.0.is_active() {
-            self.0.is_ready()
-        } else {
-            false
-        }
+        self.0.is_active() && self.0.is_ready()
     }
 
     /// Returns the number of available acknowledged-publish send slots.
@@ -988,7 +984,7 @@ impl StreamingPayload {
 mod tests {
     use std::{future::Future, pin::Pin, pin::pin, rc::Rc, task::Poll};
 
-    use ntex_io::{Io, testing::IoTest};
+    use ntex_io::{Io, IoConfig, testing::IoTest};
     use ntex_service::cfg::SharedCfg;
     use ntex_util::{future::lazy, time::Millis, time::sleep, time::timeout};
 
@@ -1047,7 +1043,10 @@ mod tests {
     fn setup(cap: usize) -> (IoTest, Io, Rc<MqttShared>, MqttSink) {
         let (client, server) = IoTest::create();
         client.remote_buffer_cap(1024);
-        let io = Io::new(server, SharedCfg::new("test"));
+        let io = Io::new(
+            server,
+            SharedCfg::new("test").add(IoConfig::new().set_write_backpressure(64 * 1024)),
+        );
         let shared = Rc::new(MqttShared::new(
             io.get_ref(),
             codec::Codec::new(),

@@ -180,7 +180,7 @@ where
 #[cfg(test)]
 mod tests {
     use ntex_bytes::Bytes;
-    use ntex_io::{Io, testing::IoTest};
+    use ntex_io::{Io, IoConfig, testing::IoTest};
     use ntex_service::{Pipeline, cfg::SharedCfg};
     use ntex_util::future::lazy;
     use std::{future::Future, pin::pin, task::Poll};
@@ -196,7 +196,10 @@ mod tests {
     #[ntex::test]
     async fn test_wr_backpressure() {
         let (client, server) = IoTest::create();
-        let io = Io::new(server, SharedCfg::new("DBG"));
+        let io = Io::new(
+            server,
+            SharedCfg::new("DBG").add(IoConfig::new().set_write_backpressure(64 * 1024)),
+        );
         let codec = codec::Codec::default();
         let shared = Rc::new(MqttShared::new(io.get_ref(), codec, false, Rc::default()));
         let sink = MqttSink::new(shared.clone());
