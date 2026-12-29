@@ -18,6 +18,9 @@
   `PublishReceived` are invalid. `PublishRelease` is now sent without them,
   `release()` still returns the error [MQTT-4.3.3-4]
 
+* v3, v5: Fix `set_min_chunk_size(0)`. Payload chunks after the first one are now
+  processed as they arrive, previously the rest of the payload was buffered in full
+
 ## [10.0.2] - 2026-11-17
 
 * Decode input received together with a keep-alive or frame-read timer expiry before
