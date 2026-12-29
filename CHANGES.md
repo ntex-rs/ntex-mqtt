@@ -6,6 +6,14 @@
   of the packet received together with a keep-alive or frame-read timer expiry
   disabled both timeouts, it is now delivered and the timeout applies
 
+* v3, v5: Fix `StreamingPayload` of a failed or zero-size publish affecting another
+  stream. Its chunk could be written to the other publish, or dropping it closed the
+  connection
+
+* v3, v5: Close the connection if `StreamingPayload` is dropped after the `QoS 1`
+  header is sent but before the first chunk. The publish stayed incomplete, later
+  publishes failed or waited forever
+
 ## [10.0.2] - 2026-11-17
 
 * Decode input received together with a keep-alive or frame-read timer expiry before
