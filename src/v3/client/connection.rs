@@ -471,21 +471,27 @@ mod tests {
     use ntex_io::{Io, IoConfig, testing::IoTest};
     use ntex_service::cfg::SharedCfg;
 
+    use crate::error::{MqttProtocolError, PayloadError};
+
     use super::*;
 
     /// Fixed-header byte identifying an MQTT ping request.
     const PINGREQ: u8 = 0b1100_0000;
     /// Shortened keep-alive interval used by timing tests.
     const INTERVAL: Millis = Millis(200);
+    /// `PUBLISH` to the topic `t` with the first 2 bytes of a 10-byte payload.
+    const PARTIAL_PUBLISH: &[u8] = b"\x30\x0d\x00\x01tab";
 
     /// Create a paired test transport, shared client state, and a sending handle.
     fn setup() -> (IoTest, Io, Rc<MqttShared>, MqttSink) {
+        setup_with(IoConfig::new().set_write_backpressure(64 * 1024))
+    }
+
+    /// Same as `setup()` with a custom I/O configuration.
+    fn setup_with(cfg: IoConfig) -> (IoTest, Io, Rc<MqttShared>, MqttSink) {
         let (client, server) = IoTest::create();
         client.remote_buffer_cap(1024);
-        let io = Io::new(
-            server,
-            SharedCfg::new("test").add(IoConfig::new().set_write_backpressure(64 * 1024)),
-        );
+        let io = Io::new(server, SharedCfg::new("test").add(cfg));
         let shared = Rc::new(MqttShared::new(
             io.get_ref(),
             codec::Codec::default(),
@@ -726,5 +732,138 @@ mod tests {
         .await
         .unwrap();
         assert!(!sink.is_open());
+    }
+
+    /// STATEMENT: A `Stop` handler can wait for a publish handler that reads a streamed payload.
+    ///
+    /// HOW:
+    /// - Start the client with a `Stop` handler that waits for the publish handler's `read_all()` result.
+    /// - Send a partial publish, then close the peer or let the frame-read timeout expire.
+    /// - Assert the client stops within a timeout and the reader got the error of the stop reason.
+    #[ntex::test]
+    async fn test_stop_handler_waits_for_payload_reader() {
+        use ntex_util::{channel::mpsc, future::join, time::timeout};
+
+        for (close, expected) in [
+            (true, PayloadError::Disconnected),
+            (
+                false,
+                PayloadError::Protocol(MqttProtocolError::ReadTimeout),
+            ),
+        ] {
+            let mut cfg = IoConfig::new();
+            if !close {
+                cfg = cfg.set_frame_read_rate(Seconds(1), Seconds(1), 1000);
+            }
+            let (client, io, shared, _sink) = setup_with(cfg);
+            let conn = Client::new(io.into(), shared, false, Seconds::ZERO, 16, 32 * 1024);
+
+            let (started_tx, started_rx) = mpsc::channel();
+            let (read_tx, read_rx) = mpsc::channel();
+            let (stop_tx, stop_rx) = mpsc::channel();
+            let read_rx = Rc::new(read_rx);
+            let fut = conn.start_with_control(
+                fn_service(move |msg: ProtocolMessage| {
+                    let (started, read) = (started_tx.clone(), read_tx.clone());
+                    async move {
+                        let ProtocolMessage::Publish(msg) = msg else {
+                            panic!("unexpected message: {msg:?}");
+                        };
+                        let _ = started.send(());
+                        let _ = read.send(msg.read_all().await);
+                        Ok::<_, ()>(msg.ack())
+                    }
+                }),
+                fn_service(move |msg: control::Control<()>| {
+                    let (read, stop) = (read_rx.clone(), stop_tx.clone());
+                    async move {
+                        if let control::Control::Stop(_) = msg {
+                            let _ = stop.send(read.recv().await);
+                        }
+                        Ok::<_, ()>(None)
+                    }
+                }),
+            );
+
+            client.write(PARTIAL_PUBLISH);
+            let res = timeout(
+                Millis(5000),
+                join(fut, async {
+                    started_rx.recv().await.unwrap();
+                    if close {
+                        client.close().await;
+                    }
+                }),
+            )
+            .await;
+            assert!(res.is_ok(), "client is not stopped, expected {expected:?}");
+            assert_eq!(stop_rx.recv().await, Some(Some(Err(expected))));
+        }
+    }
+
+    /// STATEMENT: A payload reader that outlives its publish handler gets the error that stopped the client.
+    ///
+    /// HOW:
+    /// - Route a publish to `e`, whose handler waits, then a partial publish to `t`, whose payload is read in a spawned task.
+    /// - Let the frame-read timeout expire, or make the `e` handler fail.
+    /// - Assert the reader gets `ReadTimeout` or `Service` rather than `Disconnected`.
+    #[ntex::test]
+    async fn test_payload_reader_gets_stop_error() {
+        use ntex_util::{channel::mpsc, future::join, time::timeout};
+
+        for (fail, expected) in [
+            (
+                false,
+                PayloadError::Protocol(MqttProtocolError::ReadTimeout),
+            ),
+            (true, PayloadError::Service),
+        ] {
+            let mut cfg = IoConfig::new();
+            if !fail {
+                cfg = cfg.set_frame_read_rate(Seconds(1), Seconds(1), 1000);
+            }
+            let (client, io, shared, _sink) = setup_with(cfg);
+            let conn = Client::new(io.into(), shared, false, Seconds::ZERO, 16, 32 * 1024);
+
+            let (fail_tx, fail_rx) = mpsc::channel::<()>();
+            let (started_tx, started_rx) = mpsc::channel();
+            let (read_tx, read_rx) = mpsc::channel();
+            let fail_rx = Rc::new(fail_rx);
+            let fut = conn
+                .resource("e", move |_: Publish| {
+                    let fail = fail_rx.clone();
+                    async move {
+                        fail.recv().await;
+                        Err::<(), ()>(())
+                    }
+                })
+                .resource("t", move |mut msg: Publish| {
+                    let read = read_tx.clone();
+                    let _ = started_tx.send(());
+                    async move {
+                        let payload = msg.take_payload();
+                        ntex_util::spawn(async move {
+                            let _ = read.send(payload.read_all().await);
+                        });
+                        Ok(())
+                    }
+                })
+                .start_default();
+
+            client.write(b"\x30\x03\x00\x01e");
+            client.write(PARTIAL_PUBLISH);
+            let res = timeout(
+                Millis(5000),
+                join(fut, async {
+                    started_rx.recv().await.unwrap();
+                    if fail {
+                        fail_tx.send(()).unwrap();
+                    }
+                }),
+            )
+            .await;
+            assert!(res.is_ok(), "client is not stopped, expected {expected:?}");
+            assert_eq!(read_rx.recv().await, Some(Err(expected)));
+        }
     }
 }
