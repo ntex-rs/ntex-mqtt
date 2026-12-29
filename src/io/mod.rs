@@ -4260,12 +4260,14 @@ mod tests {
     /// STATEMENT: A backpressure-control response encoding error is delivered as the protocol stop reason.
     ///
     /// HOW:
-    /// - Queue enough output to enable backpressure and return an unencodable `X` from its control handler.
+    /// - Queue enough output for a blocked peer to enable backpressure and return an unencodable `X` from its control handler.
     /// - Drive the dispatcher to completion and verify exactly one enable and one malformed-encoding stop message.
     #[ntex::test]
     async fn test_wr_response_encode_error() {
-        let (client, server) = create();
-        client.remote_buffer_cap(1024 * 1024);
+        let (client, server) = Io::create();
+        client.remote_buffer_cap(0);
+        let cfg = IoConfig::new().set_write_backpressure(64 * 1024);
+        let server = nio::Io::new(server, SharedCfg::new("DBG").add(cfg));
         let messages = Rc::new(RefCell::new(Vec::new()));
         let seen = messages.clone();
         let (mut dispatcher, io) = Dispatcher::new_debug(
@@ -4293,6 +4295,7 @@ mod tests {
             .unwrap();
         assert!(io.is_wr_backpressure());
         ntex_util::future::lazy(|cx| dispatcher.inner.enter_backpressure(cx)).await;
+        client.remote_buffer_cap(1024 * 1024);
         assert_eq!(timeout(Millis(5_000), dispatcher).await, Ok(Ok(())));
         assert_eq!(&*messages.borrow(), &["enabled", "encode error"]);
     }
@@ -4348,15 +4351,16 @@ mod tests {
     /// STATEMENT: An elapsed write timer is harmless after output backpressure has already cleared.
     ///
     /// HOW:
-    /// - Arm a write timer while encoded output exceeds the high watermark.
+    /// - Arm a write timer while output for a blocked peer exceeds the high watermark.
     /// - Flush all output, then handle the stale expiration and verify the timer stops without a protocol error.
     #[ntex::test]
     async fn test_stale_write_timeout_after_flush() {
-        let (_client, mut dispatcher) = idle_dispatcher(
+        let (client, mut dispatcher) = idle_dispatcher(
             IoConfig::new()
                 .set_write_backpressure(32 * 1024)
                 .set_write_timeout(Seconds(30)),
         );
+        client.remote_buffer_cap(0);
         let inner = &mut dispatcher.inner;
         inner
             .io
@@ -4365,6 +4369,7 @@ mod tests {
         assert!(inner.io.is_wr_backpressure());
         inner.start_write_timer();
         assert_eq!(inner.timers.active, Timer::Write);
+        client.remote_buffer_cap(1024 * 1024);
         inner.io.flush(true).await.unwrap();
         assert!(!inner.io.is_wr_backpressure());
         assert_eq!(inner.handle_timeout(), Ok(()));

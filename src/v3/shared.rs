@@ -883,7 +883,7 @@ impl AckType {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use ntex_io::{Io, testing::IoTest};
+    use ntex_io::{Io, IoConfig, testing::IoTest};
     use ntex_service::cfg::SharedCfg;
     use ntex_util::time::{Millis, timeout};
 
@@ -972,7 +972,10 @@ mod tests {
 
         let (peer, transport) = IoTest::create();
         peer.remote_buffer_cap(0);
-        let io = Io::new(transport, SharedCfg::new("test"));
+        let io = Io::new(
+            transport,
+            SharedCfg::new("test").add(IoConfig::new().set_write_backpressure(64 * 1024)),
+        );
         let shared = MqttShared::new(io.get_ref(), codec::Codec::default(), true, Rc::default());
         io.encode_slice(&vec![0; 128 * 1024]).unwrap();
         assert!(io.is_wr_backpressure());

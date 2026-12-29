@@ -468,7 +468,7 @@ mod tests {
     use std::time::{Duration, Instant};
 
     use ntex_bytes::Bytes;
-    use ntex_io::{Io, testing::IoTest};
+    use ntex_io::{Io, IoConfig, testing::IoTest};
     use ntex_service::cfg::SharedCfg;
 
     use super::*;
@@ -482,7 +482,10 @@ mod tests {
     fn setup() -> (IoTest, Io, Rc<MqttShared>, MqttSink) {
         let (client, server) = IoTest::create();
         client.remote_buffer_cap(1024);
-        let io = Io::new(server, SharedCfg::new("test"));
+        let io = Io::new(
+            server,
+            SharedCfg::new("test").add(IoConfig::new().set_write_backpressure(64 * 1024)),
+        );
         let shared = Rc::new(MqttShared::new(
             io.get_ref(),
             codec::Codec::default(),
