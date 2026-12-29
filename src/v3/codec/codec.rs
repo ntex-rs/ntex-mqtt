@@ -74,10 +74,9 @@ impl Codec {
     /// Set the buffered-byte threshold for incoming payload chunks.
     ///
     /// The first chunk may be empty when fewer bytes are available than the threshold.
-    /// With a nonzero threshold, subsequent chunks are emitted when at least that many
-    /// bytes are buffered or the remaining payload is complete.
-    /// The default is zero: the first chunk is emitted immediately, but subsequent
-    /// chunks wait until all remaining payload bytes are available.
+    /// Subsequent chunks are emitted when at least that many bytes are buffered or the
+    /// remaining payload is complete.
+    /// With the default of zero, payload bytes are emitted as soon as they are available.
     pub fn set_min_chunk_size(&self, size: u32) {
         self.min_chunk_size.set(size);
     }
@@ -207,9 +206,10 @@ impl Decoder for Codec {
                 }
                 DecodeState::PublishPayload(remaining) => {
                     let len = src.len() as u32;
-                    let min_chunk_size = self.min_chunk_size.get();
+                    // chunks are not empty, even if there is no minimum size
+                    let min_chunk_size = self.min_chunk_size.get().max(1);
 
-                    return if (len >= remaining) || (min_chunk_size != 0 && len >= min_chunk_size) {
+                    return if len >= min(remaining, min_chunk_size) {
                         let payload = src.split_to(min(src.len(), remaining as usize));
                         let remaining = remaining - payload.len() as u32;
 
@@ -456,6 +456,41 @@ mod tests {
         assert_eq!(pkt.payload_size, 0);
         assert!(payload.is_empty());
         assert!(!codec.is_payload_pending());
+    }
+
+    /// STATEMENT: With a zero chunk threshold, every payload chunk is decoded as soon as its bytes arrive.
+    ///
+    /// HOW:
+    /// - Decode the header of a six-byte payload with no payload bytes and assert an empty input yields no chunk.
+    /// - Append two parts of the payload, the last one with a ping, and check the chunk, its final flag, and `is_payload_pending` after each.
+    /// - Decode the ping to verify the last chunk stops at the end of the payload.
+    #[test]
+    fn test_zero_min_chunk_size() {
+        let codec = Codec::new();
+        codec.set_min_chunk_size(0);
+        let mut src = BytesMut::from(&b"\x30\x09\x00\x01a"[..]);
+        let Some(Decoded::Publish(_, payload, _, _)) = codec.decode(&mut src).unwrap() else {
+            panic!()
+        };
+        assert!(payload.is_empty());
+        assert_eq!(codec.decode(&mut src), Ok(None));
+
+        for (input, chunk, eof) in [
+            (&b"ab"[..], &b"ab"[..], false),
+            (b"cdef\xc0\x00", b"cdef", true),
+        ] {
+            src.extend_from_slice(input);
+            assert_eq!(
+                codec.decode(&mut src),
+                Ok(Some(Decoded::PayloadChunk(Bytes::from_static(chunk), eof)))
+            );
+            assert_eq!(codec.is_payload_pending(), !eof);
+        }
+        assert_eq!(
+            codec.decode(&mut src),
+            Ok(Some(Decoded::Packet(Packet::PingRequest, 0)))
+        );
+        assert!(src.is_empty());
     }
 
     /// STATEMENT: Decoding issues arrival tickets to `QoS 1` and `QoS 2` publishes only.
