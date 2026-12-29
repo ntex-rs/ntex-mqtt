@@ -7,9 +7,10 @@ use ntex_io::IoRef;
 use ntex_util::{HashMap, channel::pool};
 
 use crate::io::{FrameState, STREAM_TAG};
+use crate::payload::{OutgoingPayload, PayloadSource};
 use crate::send_queue::{self, SendQueue, SendQueueOwner, WaitSendPermit};
 use crate::v5::codec::{self, Decoded, Encoded, Packet, Publish};
-use crate::{QoS, error, error::SendPacketError, payload::PayloadSource, types::packet_type};
+use crate::{QoS, error, error::SendPacketError, types::packet_type};
 
 bitflags::bitflags! {
     /// Connection role and lifecycle markers, with negotiated options where applicable.
@@ -59,8 +60,10 @@ pub struct MqttShared {
     send_queue: RefCell<SendQueue>,
     /// Encoding failure retained when an outgoing streaming payload is abandoned.
     encode_error: Cell<Option<error::EncodeError>>,
-    /// Outgoing payload bytes still required; `None` when no streaming publish is open.
-    streaming_remaining: Cell<Option<num::NonZeroU32>>,
+    /// Open outgoing stream and its remaining payload bytes; `None` when no stream is open.
+    streaming: Cell<Option<(u64, num::NonZeroU32)>>,
+    /// Identifier for the next outgoing stream, wrapping.
+    next_stream: Cell<u64>,
     /// Encoded non-publish packets buffered until the outgoing payload completes.
     deferred: Cell<Option<BytePages>>,
     /// Callback for nonblocking publishes; disconnects supply a synthetic ack and `true`.
@@ -150,7 +153,8 @@ impl MqttShared {
             payload: PayloadSource::default(),
             on_publish_ack: Cell::new(None),
             encode_error: Cell::new(None),
-            streaming_remaining: Cell::new(None),
+            streaming: Cell::new(None),
+            next_stream: Cell::new(0),
             deferred: Cell::new(None),
         }
     }
@@ -280,7 +284,19 @@ impl MqttShared {
 
     /// Returns whether more bytes are required for an outgoing publish payload.
     pub(super) fn is_streaming(&self) -> bool {
-        self.streaming_remaining.get().is_some()
+        self.streaming.get().is_some()
+    }
+
+    /// Allocates an identifier for an outgoing stream, the stream is not open yet.
+    pub(super) fn next_stream_id(&self) -> u64 {
+        let id = self.next_stream.get();
+        self.next_stream.set(id.wrapping_add(1));
+        id
+    }
+
+    /// Returns whether the header of this outgoing stream is encoded and its payload is incomplete.
+    pub(super) fn is_stream_open(&self, id: u64) -> bool {
+        self.streaming.get().is_some_and(|(open, _)| open == id)
     }
 
     /// Waits until a `QoS 0` publish can be encoded.
@@ -559,23 +575,11 @@ impl MqttShared {
 
     /// Rejects starting a publish while another outgoing payload is incomplete.
     fn check_streaming(&self) -> Result<(), error::EncodeError> {
-        if self.streaming_remaining.get().is_some() {
+        if self.is_streaming() {
             Err(error::EncodeError::ExpectPayload)
         } else {
             Ok(())
         }
-    }
-
-    /// Computes remaining outgoing payload bytes after an optional initial chunk.
-    ///
-    /// The caller applies this value only after encoding succeeds.
-    ///
-    /// # Panics
-    ///
-    /// In debug builds, panics if the initial chunk exceeds `pkt.payload_size`.
-    fn streaming_size(pkt: &Publish, payload: Option<&Bytes>) -> Option<num::NonZeroU32> {
-        let len = payload.map_or(0, Bytes::len);
-        num::NonZeroU32::new(pkt.payload_size - len as u32)
     }
 
     /// Encodes a packet, deferring its bytes until any outgoing publish payload completes.
@@ -583,53 +587,54 @@ impl MqttShared {
         self.io.encode(Encoded::Packet(pkt), self)
     }
 
-    /// Encodes an outgoing publish header and optional initial payload bytes.
+    /// Encodes a publish and opens its stream if the payload follows in chunks.
     ///
-    /// Rejects overlapping publish streams and records remaining bytes only after success.
-    /// The initial payload must not exceed `pkt.payload_size`.
-    ///
-    /// # Panics
-    ///
-    /// In debug builds, panics if the initial payload exceeds its declared size.
+    /// Rejects a publish while another stream is open. A failed publish does not open a stream.
     pub(super) fn encode_publish(
         &self,
         pkt: Publish,
-        payload: Option<Bytes>,
+        payload: OutgoingPayload,
     ) -> Result<(), error::EncodeError> {
         self.check_streaming()?;
-        let remaining = Self::streaming_size(&pkt, payload.as_ref());
+        let (payload, stream) = match payload {
+            OutgoingPayload::Full(payload) => (Some(payload), None),
+            OutgoingPayload::Stream(id) => {
+                let size = num::NonZeroU32::new(pkt.payload_size);
+                (None, size.map(|size| (id, size)))
+            }
+        };
         self.io
             .encode(Encoded::Publish(pkt, payload), &self.codec)?;
-        self.streaming_remaining.set(remaining);
+        self.streaming.set(stream);
         Ok(())
     }
 
-    /// Appends a payload chunk and returns whether more bytes are required.
+    /// Appends a payload chunk to an outgoing stream.
     ///
-    /// Rejects chunks without an open stream; an oversized chunk terminates the connection.
+    /// Rejects the chunk if this stream is not open; an oversized chunk terminates the connection.
     /// Completing the payload flushes deferred packets and wakes waiting publishers.
     pub(super) fn encode_publish_payload(
         &self,
+        id: u64,
         payload: Bytes,
-    ) -> Result<bool, error::EncodeError> {
-        if let Some(remaining) = self.streaming_remaining.get() {
-            let len = payload.len() as u32;
-            if len > remaining.get() {
-                self.force_close();
-                Err(error::EncodeError::OverPublishSize)
-            } else {
-                self.io.encode(Encoded::PayloadChunk(payload), self)?;
-                let remaining = num::NonZeroU32::new(remaining.get() - len);
-                self.streaming_remaining.set(remaining);
-                if remaining.is_none() {
-                    // publishes waiting for the streaming payload to complete
-                    self.io.wake(STREAM_TAG);
-                }
-                Ok(remaining.is_some())
-            }
-        } else {
-            Err(error::EncodeError::UnexpectedPayload)
+    ) -> Result<(), error::EncodeError> {
+        let Some((_, remaining)) = self.streaming.get().filter(|(open, _)| *open == id) else {
+            return Err(error::EncodeError::UnexpectedPayload);
+        };
+        let len = payload.len() as u32;
+        if len > remaining.get() {
+            self.force_close();
+            return Err(error::EncodeError::OverPublishSize);
         }
+        self.io.encode(Encoded::PayloadChunk(payload), self)?;
+        let remaining = num::NonZeroU32::new(remaining.get() - len);
+        self.streaming
+            .set(remaining.map(|remaining| (id, remaining)));
+        if remaining.is_none() {
+            // publishes waiting for the streaming payload to complete
+            self.io.wake(STREAM_TAG);
+        }
+        Ok(())
     }
 
     /// Processes an acknowledgment and closes the connection on a protocol violation.
@@ -770,28 +775,22 @@ impl MqttShared {
     /// Encodes a publish and registers its expected acknowledgment after success.
     ///
     /// Rejects an in-use identifier or an overlapping stream; `QoS 1` publishes are
-    /// also queued for PUBACK ordering. The initial payload must fit `pkt.payload_size`.
-    ///
-    /// # Panics
-    ///
-    /// In debug builds, panics if the initial payload exceeds its declared size.
+    /// also queued for PUBACK ordering.
     pub(super) fn wait_publish_response(
         &self,
         id: num::NonZeroU16,
         ack: AckType,
         pkt: Publish,
-        payload: Option<Bytes>,
+        payload: OutgoingPayload,
     ) -> Result<pool::Receiver<Ack>, SendPacketError> {
         self.check_streaming()?;
-        let remaining = Self::streaming_size(&pkt, payload.as_ref());
 
         let mut queues = self.queues.borrow_mut();
         if queues.inflight.contains_key(&id) {
             Err(SendPacketError::PacketIdInUse(id))
         } else {
-            match self.io.encode(Encoded::Publish(pkt, payload), &self.codec) {
+            match self.encode_publish(pkt, payload) {
                 Ok(()) => {
-                    self.streaming_remaining.set(remaining);
                     let (tx, rx) = self.pool.queue.channel();
                     queues.inflight.insert(id, (Some(tx), ack));
                     if matches!(ack, AckType::Publish) {
@@ -808,28 +807,22 @@ impl MqttShared {
     ///
     /// Rejects an in-use packet identifier or an overlapping stream. Completion is
     /// reported through the installed publish callback for `QoS 1`; if absent,
-    /// processing PUBACK will panic later. The initial payload must fit `pkt.payload_size`.
-    ///
-    /// # Panics
-    ///
-    /// In debug builds, panics if the initial payload exceeds its declared size.
+    /// processing PUBACK will panic later.
     pub(super) fn wait_publish_response_no_block(
         &self,
         id: num::NonZeroU16,
         ack: AckType,
         pkt: Publish,
-        payload: Option<Bytes>,
+        payload: Bytes,
     ) -> Result<(), SendPacketError> {
         self.check_streaming()?;
-        let remaining = Self::streaming_size(&pkt, payload.as_ref());
 
         let mut queues = self.queues.borrow_mut();
         if queues.inflight.contains_key(&id) {
             Err(SendPacketError::PacketIdInUse(id))
         } else {
-            match self.io.encode(Encoded::Publish(pkt, payload), &self.codec) {
+            match self.encode_publish(pkt, OutgoingPayload::Full(payload)) {
                 Ok(()) => {
-                    self.streaming_remaining.set(remaining);
                     queues.inflight.insert(id, (None, ack));
                     if matches!(ack, AckType::Publish) {
                         queues.pubacks.push_back(id);

@@ -6,6 +6,7 @@ use ntex_util::{channel::pool, future::Either};
 
 use super::codec::{self, EncodeLtd};
 use super::shared::{Ack, AckType, MqttShared, SendPermit};
+use crate::payload::OutgoingPayload;
 use crate::{error::EncodeError, error::SendPacketError, types::QoS};
 
 /// Cloneable handle for sending MQTT packets on a client or server connection.
@@ -343,7 +344,7 @@ impl PublishBuilder {
             self.packet.qos = QoS::AtMostOnce;
             self.packet.payload_size = payload.len() as u32;
             self.shared
-                .encode_publish(self.packet, Some(payload))
+                .encode_publish(self.packet, OutgoingPayload::Full(payload))
                 .map_err(SendPacketError::Encode)
         } else {
             log::error!("Mqtt sink is disconnected");
@@ -369,15 +370,15 @@ impl PublishBuilder {
             log::trace!("Publish (QoS-0) to {:?}", self.packet.topic);
 
             let stream = StreamingPayload {
+                id: self.shared.next_stream_id(),
                 rx: Cell::new(None),
                 shared: self.shared.clone(),
-                inprocess: Cell::new(true),
             };
 
             self.packet.qos = QoS::AtMostOnce;
             self.packet.payload_size = size;
             self.shared
-                .encode_publish(self.packet, None)
+                .encode_publish(self.packet, OutgoingPayload::Stream(stream.id))
                 .map_err(SendPacketError::Encode)
                 .map(|()| stream)
         } else {
@@ -435,12 +436,8 @@ impl PublishBuilder {
             let idx = self.shared.set_publish_id(&mut self.packet);
 
             log::trace!("Publish (QoS1) to {:#?}", self.packet);
-            self.shared.wait_publish_response_no_block(
-                idx,
-                AckType::Publish,
-                self.packet,
-                Some(payload),
-            )
+            self.shared
+                .wait_publish_response_no_block(idx, AckType::Publish, self.packet, payload)
         } else {
             Err(SendPacketError::Disconnected)
         }
@@ -454,9 +451,9 @@ impl PublishBuilder {
     /// in sequential chunks; no chunks are needed for zero.
     /// This call immediately enters the send-credit queue, even before the future
     /// is polled.
-    /// Dropping the sender before the header is encoded cancels the send. Once
-    /// payload sending has begun, dropping it with remaining bytes terminates the
-    /// connection. An already active stream can cause [`EncodeError::ExpectPayload`].
+    /// Dropping the sender before the header is encoded cancels the send. After
+    /// that, dropping it with remaining bytes terminates the connection, even if no
+    /// chunk was sent. An already active stream can cause [`EncodeError::ExpectPayload`].
     ///
     /// The acknowledgement is read by the connection dispatcher. Awaiting it in a
     /// handler of the same connection can stall while reading is paused; see
@@ -469,10 +466,11 @@ impl PublishBuilder {
         StreamingPayload,
     ) {
         let (tx, rx) = self.shared.pool.waiters.channel();
+        let id = self.shared.next_stream_id();
         let stream = StreamingPayload {
+            id,
             rx: Cell::new(Some(rx)),
             shared: self.shared.clone(),
-            inprocess: Cell::new(false),
         };
 
         if self.shared.is_active() {
@@ -483,7 +481,7 @@ impl PublishBuilder {
             let permit = self.shared.wait_send_ready();
             let fut = async move {
                 let permit = permit.await?;
-                self.stream_at_least_once_inner(tx, None, permit).await
+                self.stream_at_least_once_inner(id, tx, permit).await
             };
             (Either::Left(fut), stream)
         } else {
@@ -505,9 +503,12 @@ impl PublishBuilder {
 
         // send publish to client, the in-flight publish holds the send credit
         log::trace!("Publish (QoS1) to {:#?}", self.packet);
-        let rx =
-            self.shared
-                .wait_publish_response(idx, AckType::Publish, self.packet, Some(payload));
+        let rx = self.shared.wait_publish_response(
+            idx,
+            AckType::Publish,
+            self.packet,
+            OutgoingPayload::Full(payload),
+        );
         drop(permit);
         rx?.await
             .map(Ack::publish)
@@ -517,8 +518,8 @@ impl PublishBuilder {
     /// Encodes a streaming `QoS 1` header, signals payload readiness, and awaits acknowledgement.
     async fn stream_at_least_once_inner(
         mut self,
+        id: u64,
         tx: pool::Sender<()>,
-        chunk: Option<Bytes>,
         permit: SendPermit,
     ) -> Result<codec::PublishAck, SendPacketError> {
         // packet id
@@ -530,13 +531,18 @@ impl PublishBuilder {
         if tx.is_canceled() {
             Err(SendPacketError::StreamingCancelled)
         } else {
-            let rx = self
-                .shared
-                .wait_publish_response(idx, AckType::Publish, self.packet, chunk);
+            let rx = self.shared.wait_publish_response(
+                idx,
+                AckType::Publish,
+                self.packet,
+                OutgoingPayload::Stream(id),
+            );
             drop(permit);
+            // a rejected header drops `tx`, which cancels the payload sender
+            let rx = rx?;
             let _ = tx.send(());
 
-            rx?.await
+            rx.await
                 .map(Ack::publish)
                 .map_err(|_| SendPacketError::Disconnected)
         }
@@ -582,7 +588,12 @@ impl PublishBuilder {
         log::trace!("Publish (QoS2) to {:#?}", self.packet);
 
         // the in-flight publish holds the send credit
-        let rx = shared.wait_publish_response(idx, AckType::Receive, self.packet, Some(payload));
+        let rx = shared.wait_publish_response(
+            idx,
+            AckType::Receive,
+            self.packet,
+            OutgoingPayload::Full(payload),
+        );
         drop(permit);
         let rx = rx?;
         let guard = ReleaseGuard(idx, &shared);
@@ -917,16 +928,16 @@ impl UnsubscribeBuilder {
 ///
 /// Send chunks sequentially with [`send`](Self::send). For `QoS 1`, drive the
 /// companion send future concurrently to encode the header and receive its
-/// acknowledgement. Once payload sending begins, dropping an incomplete sender
-/// terminates the connection.
+/// acknowledgement. Once the header is encoded, dropping an incomplete sender
+/// terminates the connection, even if no chunk was sent.
 pub struct StreamingPayload {
     /// Connection state owning the remaining-byte count and transport buffers.
     shared: Rc<MqttShared>,
     /// One-shot header-ready notification for `QoS 1`; taken by the first `send` call.
     rx: Cell<Option<pool::Receiver<()>>>,
-    /// Active immediately for `QoS 0`, or after the header-ready wait for `QoS 1`.
-    /// Cleared on the final encoded chunk so dropping a completed sender does not abort.
-    inprocess: Cell<bool>,
+    /// Identifies this stream; `shared` holds it while the header is encoded and the
+    /// payload is incomplete.
+    id: u64,
 }
 
 impl fmt::Debug for StreamingPayload {
@@ -937,7 +948,7 @@ impl fmt::Debug for StreamingPayload {
 
 impl Drop for StreamingPayload {
     fn drop(&mut self) {
-        if self.inprocess.get() && self.shared.is_streaming() {
+        if self.shared.is_stream_open(self.id) {
             self.shared.streaming_dropped();
         }
     }
@@ -951,8 +962,11 @@ impl StreamingPayload {
     /// exactly the declared payload size. Success means bytes are encoded, not
     /// that the peer has received or acknowledged them.
     ///
-    /// Returns [`SendPacketError::StreamingCancelled`] if the header-ready channel
-    /// is cancelled, and [`SendPacketError::Disconnected`] if the connection closes.
+    /// Dropping the returned future while it waits for the header cancels the stream.
+    ///
+    /// Returns [`SendPacketError::StreamingCancelled`] if the companion send future
+    /// fails or is dropped before the header is encoded, and
+    /// [`SendPacketError::Disconnected`] if the connection closes.
     /// A chunk exceeding the remaining size returns [`EncodeError::OverPublishSize`]
     /// and terminates the connection. Sending after completion, including a
     /// chunk for a zero-size payload, returns [`EncodeError::UnexpectedPayload`].
@@ -962,16 +976,12 @@ impl StreamingPayload {
                 return Err(SendPacketError::StreamingCancelled);
             }
             log::trace!("Publish is encoded, ready to process payload");
-            self.inprocess.set(true);
         }
 
-        if self.inprocess.get() {
+        if self.shared.is_stream_open(self.id) {
             log::trace!("Sending payload chunk: {:?}", chunk.len());
             self.shared.want_payload_stream().await?;
-
-            if !self.shared.encode_publish_payload(chunk)? {
-                self.inprocess.set(false);
-            }
+            self.shared.encode_publish_payload(self.id, chunk)?;
             Ok(())
         } else {
             Err(EncodeError::UnexpectedPayload.into())
@@ -1356,6 +1366,150 @@ mod tests {
             .await
             .unwrap();
         assert!(sink.is_open());
+    }
+
+    /// STATEMENT: A stream whose header is rejected cancels its payload sender and does not affect another stream.
+    ///
+    /// HOW:
+    /// - Reject one `QoS 1` stream for its wildcard topic, and another because a `QoS 0` stream is open.
+    /// - Send a chunk through both rejected senders, assert `StreamingCancelled`, and drop them.
+    /// - Complete the open stream and assert the peer received only that publish.
+    #[ntex::test]
+    async fn test_rejected_stream_header_cancels_payload() {
+        let (client, _io, _shared, sink) = setup(4);
+        let (send, malformed) = sink.publish("a/+").stream_at_least_once(1);
+        assert_eq!(
+            send.await,
+            Err(SendPacketError::Encode(EncodeError::MalformedPacket))
+        );
+        let stream = sink.publish("a").stream_at_most_once(2).await.unwrap();
+        let (send, overlapping) = sink.publish("b").stream_at_least_once(1);
+        assert_eq!(
+            send.await,
+            Err(SendPacketError::Encode(EncodeError::ExpectPayload))
+        );
+
+        for rejected in [malformed, overlapping] {
+            assert_eq!(
+                rejected.send(Bytes::from_static(b"x")).await,
+                Err(SendPacketError::StreamingCancelled)
+            );
+        }
+        assert!(sink.is_open());
+        stream.send(Bytes::from_static(b"ab")).await.unwrap();
+        sleep(Millis(50)).await;
+        assert_eq!(client.read_any(), b"0\x06\0\x01a\0ab".as_ref());
+    }
+
+    /// STATEMENT: Dropping a payload sender after its header is encoded closes the connection, even if no chunk was sent.
+    ///
+    /// HOW:
+    /// - Poll a `QoS 1` stream to encode its header, without a chunk or with one already waiting for the header.
+    /// - Poll a `QoS 0` publish until it waits for the stream, then drop the chunk and the payload sender.
+    /// - Assert the sink is closed and both sends fail with `Disconnected`.
+    #[ntex::test]
+    async fn test_stream_dropped_after_header() {
+        for with_chunk in [false, true] {
+            let (_client, _io, _shared, sink) = setup(4);
+            let (send, stream) = sink.publish("a").stream_at_least_once(1);
+            let mut send = pin!(send);
+            let mut chunk = with_chunk.then(|| Box::pin(stream.send(Bytes::from_static(b"x"))));
+            if let Some(chunk) = &mut chunk {
+                assert!(is_pending(chunk).await);
+            }
+            assert!(is_pending(&mut send).await);
+            let mut publish = pin!(sink.publish("b").send_at_most_once(Bytes::new()));
+            assert!(is_pending(&mut publish).await);
+
+            drop(chunk);
+            assert!(sink.is_open());
+            drop(stream);
+            assert!(!sink.is_open());
+            assert_eq!(
+                timeout(Millis(1000), publish).await.unwrap(),
+                Err(SendPacketError::Disconnected)
+            );
+            assert_eq!(send.await, Err(SendPacketError::Disconnected));
+        }
+    }
+
+    /// STATEMENT: A chunk dropped after the header is encoded, but before it is queued, can be sent again.
+    ///
+    /// HOW:
+    /// - Poll a chunk until it waits for its `QoS 1` header, encode the header, and drop the chunk.
+    /// - Send the chunk again and assert the stream completes and the sink stays open after the sender is dropped.
+    #[ntex::test]
+    async fn test_dropped_chunk_is_sent_again() {
+        let (_client, _io, shared, sink) = setup(4);
+        let (send, stream) = sink.publish("a").stream_at_least_once(1);
+        let mut send = pin!(send);
+        let mut chunk = Box::pin(stream.send(Bytes::from_static(b"x")));
+        assert!(is_pending(&mut chunk).await);
+        assert!(is_pending(&mut send).await);
+        drop(chunk);
+
+        assert_eq!(stream.send(Bytes::from_static(b"x")).await, Ok(()));
+        assert!(!shared.is_streaming());
+        drop(stream);
+        assert!(sink.is_open());
+    }
+
+    /// STATEMENT: A chunk left over from a completed stream is not written to the next stream.
+    ///
+    /// HOW:
+    /// - Block writes and poll two chunks of a one-byte `QoS 0` stream until both wait.
+    /// - Unblock writes, complete the stream with the first chunk, and open another stream.
+    /// - Assert the second chunk returns `UnexpectedPayload` and the new stream still accepts its payload.
+    #[ntex::test]
+    async fn test_leftover_chunk_does_not_reach_next_stream() {
+        let (client, io, shared, sink) = setup(4);
+        let first = sink.publish("a").stream_at_most_once(1).await.unwrap();
+        block_writes(&client, &io);
+        let mut chunk = pin!(first.send(Bytes::from_static(b"1")));
+        let mut leftover = pin!(first.send(Bytes::from_static(b"2")));
+        assert!(is_pending(&mut chunk).await);
+        assert!(is_pending(&mut leftover).await);
+        unblock_writes(&client, &io).await;
+        assert_eq!(chunk.await, Ok(()));
+
+        let next = sink.publish("b").stream_at_most_once(1).await.unwrap();
+        assert_eq!(
+            leftover.await,
+            Err(SendPacketError::Encode(EncodeError::UnexpectedPayload))
+        );
+        assert!(shared.is_streaming());
+        assert_eq!(next.send(Bytes::from_static(b"3")).await, Ok(()));
+        assert!(!shared.is_streaming());
+        assert!(sink.is_open());
+    }
+
+    /// STATEMENT: Dropping the sender of a zero-size payload does not affect a later stream.
+    ///
+    /// HOW:
+    /// - Start zero-size `QoS 0` and `QoS 1` streams and assert a chunk for each returns `UnexpectedPayload`.
+    /// - Open a later stream, drop both zero-size senders, and assert the sink stays open.
+    /// - Complete the later stream.
+    #[ntex::test]
+    async fn test_zero_size_stream_dropped_during_later_stream() {
+        let (_client, _io, shared, sink) = setup(4);
+        let most_once = sink.publish("a").stream_at_most_once(0).await.unwrap();
+        let (send, least_once) = sink.publish("a").stream_at_least_once(0);
+        let mut send = pin!(send);
+        assert!(is_pending(&mut send).await);
+        for zero in [&most_once, &least_once] {
+            assert_eq!(
+                zero.send(Bytes::new()).await,
+                Err(SendPacketError::Encode(EncodeError::UnexpectedPayload))
+            );
+        }
+
+        let stream = sink.publish("b").stream_at_most_once(2).await.unwrap();
+        drop(most_once);
+        assert!(sink.is_open());
+        drop(least_once);
+        assert!(sink.is_open());
+        assert_eq!(stream.send(Bytes::from_static(b"ab")).await, Ok(()));
+        assert!(!shared.is_streaming());
     }
 
     /// STATEMENT: A customized release reason is encoded on `PUBREL` and completion restores send credit.

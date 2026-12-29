@@ -14,6 +14,15 @@ type PlStream = bstream::Receiver<PayloadError>;
 /// Producer that feeds incoming payload chunks and observes buffer backpressure.
 type PlSender = bstream::Sender<PayloadError>;
 
+/// Payload of an outgoing publish.
+#[derive(Debug)]
+pub(crate) enum OutgoingPayload {
+    /// Complete payload, encoded together with the header.
+    Full(Bytes),
+    /// The payload follows in chunks sent by the stream with this identifier.
+    Stream(u64),
+}
+
 /// Stable readiness source shared by successive incoming payload streams.
 #[derive(Default)]
 pub(crate) struct PayloadSource {
