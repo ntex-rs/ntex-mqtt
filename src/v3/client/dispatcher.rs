@@ -6,7 +6,7 @@ use ntex_util::future::{Either, join};
 
 use crate::error::{DecodeError, DispatcherError, MqttProtocolError, PayloadError, SpecViolation};
 use crate::inflight::InFlightServiceImpl;
-use crate::payload::{Payload, PayloadSource, PayloadStatus};
+use crate::payload::{Payload, PayloadStatus};
 use crate::types::packet_type;
 use crate::v3::codec::{self, Decoded, Packet};
 use crate::v3::shared::{Ack, MqttShared};
@@ -59,8 +59,6 @@ struct Inner<C> {
     control: C,
     /// Connection state used for acknowledgements, payloads, and shutdown.
     sink: Rc<MqttShared>,
-    /// Source feeding chunks to the current incoming streamed payload.
-    payload: PayloadSource,
     /// Set for an ignored streamed publication and cleared at its final chunk.
     discard_payload: Cell<bool>,
     /// Incoming packet identifiers retained until their acknowledgement exchange completes.
@@ -96,7 +94,6 @@ where
             inner: Inner {
                 sink,
                 control,
-                payload: PayloadSource::default(),
                 discard_payload: Cell::new(false),
                 inflight: RefCell::new(HashMap::default()),
             },
@@ -106,15 +103,6 @@ where
 }
 
 impl<C> Inner<C> {
-    /// Fail the current payload receiver and release its sending side.
-    fn drop_payload<PErr>(&self, err: &PErr)
-    where
-        PErr: Clone,
-        PayloadError: From<PErr>,
-    {
-        self.payload.set_error(err.clone().into());
-    }
-
     /// Acknowledge handled publish packet
     ///
     /// `QoS 1` publish is acknowledged with `PublishAck` [MQTT-4.3.2-2], `QoS 2` publish
@@ -142,7 +130,7 @@ where
     type Error = DispatcherError<E>;
 
     fn bind(&self, ctx: BindCtx<'_>) {
-        self.inner.payload.bind(&ctx);
+        self.inner.sink.payload.bind(&ctx);
         ctx.bind(&self.publish);
         ctx.bind(&self.inner.control);
     }
@@ -153,7 +141,9 @@ where
         // payload backpressure, reading pauses while the streamed payload buffer
         // is above its high watermark, the connection is closed if the payload
         // receiver is dropped before the stream ends
-        if res1.is_ok() && res2.is_ok() && self.inner.payload.ready().await != PayloadStatus::Ready
+        if res1.is_ok()
+            && res2.is_ok()
+            && self.inner.sink.payload.ready().await != PayloadStatus::Ready
         {
             self.inner.sink.force_close();
         }
@@ -164,7 +154,7 @@ where
     }
 
     async fn shutdown(&self, ctx: Ctx<'_, Self, Session<St>>) {
-        self.inner.drop_payload(&PayloadError::Disconnected);
+        self.inner.sink.drop_payload(&PayloadError::Disconnected);
         self.inner.sink.close();
 
         ctx.shutdown(&self.inner.control).await;
@@ -230,7 +220,7 @@ where
                 let payload = if publish.payload_size == payload.len() as u32 {
                     Payload::from_bytes(payload)
                 } else {
-                    self.inner.payload.start(payload, self.max_buffer_size)
+                    self.inner.sink.payload.start(payload, self.max_buffer_size)
                 };
 
                 publish_fn(
@@ -248,7 +238,7 @@ where
                         self.inner.discard_payload.set(false);
                     }
                     Ok(None)
-                } else if self.inner.payload.feed(buf, eof) {
+                } else if self.inner.sink.payload.feed(buf, eof) {
                     Ok(None)
                 } else {
                     // the publish of the chunk failed, the connection is closing
@@ -389,7 +379,7 @@ impl<C> Inner<C> {
             .call(&self.control, pkt)
             .await
             .inspect_err(|_| {
-                self.drop_payload(&PayloadError::Service);
+                self.sink.drop_payload(&PayloadError::Service);
                 self.sink.close();
             })?
             .result
@@ -404,7 +394,7 @@ impl<C> Inner<C> {
                 unreachable!()
             }
             ProtocolMessageKind::Disconnect => {
-                self.drop_payload(&PayloadError::Service);
+                self.sink.drop_payload(&PayloadError::Service);
                 self.sink.close();
                 None
             }
