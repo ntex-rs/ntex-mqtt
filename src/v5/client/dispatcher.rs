@@ -19,7 +19,6 @@ pub(super) fn create_dispatcher<St, T, C, E>(
     publish: T,
     control: C,
     max_receive: usize,
-    max_topic_alias: u16,
     cfg: Cfg<MqttServiceConfig>,
 ) -> impl Service<Session<St>, Decoded, Res = Option<Packet>, Error = DispatcherError<E>>
 where
@@ -32,7 +31,6 @@ where
         cfg,
         publish,
         max_receive,
-        max_topic_alias,
         inner: Inner {
             sink,
             control: control.map_err(DispatcherError::Service),
@@ -54,8 +52,6 @@ pub(crate) struct Dispatcher<St, T, C, E> {
     inner: Inner<C>,
     /// Maximum tracked `QoS` 1 and `QoS` 2 publications; zero disables the check.
     max_receive: usize,
-    /// Largest accepted inbound topic-alias identifier.
-    max_topic_alias: u16,
     /// Dispatch configuration, including streamed payload buffer watermarks.
     cfg: Cfg<MqttServiceConfig>,
     /// Set for an ignored streamed publication and cleared at its final chunk.
@@ -244,7 +240,7 @@ where
                                     }
                                 }
                                 hash_map::Entry::Vacant(entry) => {
-                                    if alias.get() > self.max_topic_alias {
+                                    if alias.get() > info.sink.topic_alias_max() {
                                         return Err(SpecViolation::Connect_3_1_2_26.into());
                                     }
                                     let mut topic = publish.topic.clone();
@@ -558,7 +554,7 @@ mod tests {
         ));
         let disp = Pipeline::new(
             Session::new((), MqttSink::new(shared.clone()), SharedCfg::default()),
-            create_dispatcher(shared.clone(), publish, control, max_receive, 16, cfg.get()),
+            create_dispatcher(shared.clone(), publish, control, max_receive, cfg.get()),
         );
         (io, shared, disp)
     }

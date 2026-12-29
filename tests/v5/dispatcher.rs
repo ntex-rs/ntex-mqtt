@@ -465,7 +465,8 @@ async fn test_client_dispatcher() {
         let client = try_connect_client(
             client::Connect::new(srv.addr())
                 .client_id("user")
-                .max_receive(if case == 19 { 1 } else { 65535 }),
+                .max_receive(if case == 19 { 1 } else { 65535 })
+                .packet(|pkt| pkt.topic_alias_max = 16),
         )
         .await
         .unwrap();
