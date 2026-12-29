@@ -286,7 +286,13 @@ async fn test_client_router() {
         .await
         .unwrap();
 
-    let client = connect_client(srv.addr()).await;
+    let client = try_connect_client(
+        client::Connect::new(srv.addr())
+            .client_id("user")
+            .packet(|pkt| pkt.topic_alias_max = 1),
+    )
+    .await
+    .unwrap();
     let sink = client.sink();
     let routed = Rc::new(RefCell::new(Vec::<(String, Bytes)>::new()));
     let routed2 = routed.clone();

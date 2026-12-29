@@ -149,7 +149,6 @@ impl Client {
                     Ok::<_, ()>(msg.disconnect(codec::Disconnect::default()))
                 }),
                 self.max_receive,
-                16,
                 self.cfg,
             ),
         );
@@ -187,7 +186,6 @@ impl Client {
                 fn_service(async |pkt| Ok(Either::Left(pkt))),
                 service.into_service(),
                 self.max_receive,
-                16,
                 self.cfg,
             ),
         );
@@ -230,7 +228,6 @@ impl Client {
                 fn_service(async |pkt| Ok(Either::Left(pkt))),
                 service.into_service(),
                 self.max_receive,
-                16,
                 self.cfg,
             ),
         );
@@ -329,7 +326,6 @@ where
                     })
                 }),
                 self.max_receive,
-                16,
                 self.cfg,
             ),
         );
@@ -366,7 +362,6 @@ where
                 dispatch(self.builder.build(), self.handlers),
                 service.into_service(),
                 self.max_receive,
-                16,
                 self.cfg,
             ),
         );

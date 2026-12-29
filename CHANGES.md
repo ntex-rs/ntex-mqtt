@@ -25,6 +25,10 @@
   `Disconnected`. A control service that waits for a payload reader on `Stop` no
   longer hangs
 
+* v5: Client accepts topic aliases up to the `topic_alias_max` it sends in `CONNECT`,
+  the limit was always 16. The default is 0, set `topic_alias_max` if the server
+  uses topic aliases [MQTT-3.3.2-10]
+
 ## [10.0.2] - 2026-11-17
 
 * Decode input received together with a keep-alive or frame-read timer expiry before

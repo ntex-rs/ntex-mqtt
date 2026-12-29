@@ -403,3 +403,75 @@ async fn test_max_outbound2() -> std::io::Result<()> {
     sink.close();
     Ok(())
 }
+
+/// STATEMENT: The client accepts topic aliases up to the maximum it advertised in `CONNECT` and
+/// rejects larger ones.
+///
+/// HOW:
+/// - Connect with different `topic_alias_max` values, passing the alias to use in the client id.
+/// - Let a raw server send a QoS 1 publish with that alias and record the client's response.
+/// - Expect `PUBACK` for an alias within the maximum, and `DISCONNECT` with `TopicAliasInvalid`
+///   for a larger one or if aliases are not enabled.
+#[ntex::test]
+async fn test_client_topic_alias_max() {
+    let log = Arc::new(Mutex::new(Vec::<Packet>::new()));
+    let log2 = log.clone();
+
+    let srv = server::test_server(async move |_| {
+        let log = log2.clone();
+        fn_service(async move |io: ntex::io::Io| {
+            let codec = codec::Codec::default();
+            let Packet::Connect(con) = packet(io.recv(&codec).await.unwrap().unwrap()) else {
+                panic!("CONNECT is expected");
+            };
+            let ack = codec::ConnectAck::default();
+            io.send(Encoded::Packet(Packet::ConnectAck(Box::new(ack))), &codec)
+                .await
+                .unwrap();
+
+            let mut pkt = pkt_publish();
+            pkt.properties.topic_alias = Some(pid(con.client_id.parse().unwrap()));
+            let res = send_recv(&io, &codec, Encoded::Publish(pkt, None)).await;
+            log.lock().unwrap().push(res);
+            Ok::<_, ()>(())
+        })
+    });
+
+    for (max, alias, accepted) in [
+        (0, 1, false),
+        (5, 5, true),
+        (5, 6, false),
+        (32, 17, true),
+        (32, 32, true),
+        (32, 33, false),
+    ] {
+        let client = try_connect_client(
+            client::Connect::new(srv.addr())
+                .client_id(alias.to_string())
+                .packet(|pkt| pkt.topic_alias_max = max),
+        )
+        .await
+        .unwrap();
+        rt::spawn(
+            client.start(fn_service(async |msg: client::ProtocolMessage| {
+                Ok::<_, ()>(match msg {
+                    client::ProtocolMessage::Publish(p) => p.ack(codec::PublishAckReason::Success),
+                    msg => msg.ack(),
+                })
+            })),
+        );
+
+        wait_until(|| !log.lock().unwrap().is_empty()).await;
+        let res = log.lock().unwrap().pop().unwrap();
+        let res = match res {
+            Packet::PublishAck(_) => true,
+            Packet::Disconnect(pkt)
+                if pkt.reason_code == codec::DisconnectReasonCode::TopicAliasInvalid =>
+            {
+                false
+            }
+            pkt => panic!("unexpected response: {pkt:?}"),
+        };
+        assert_eq!(res, accepted, "maximum: {max}, alias: {alias}");
+    }
+}
