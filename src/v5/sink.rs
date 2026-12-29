@@ -692,6 +692,9 @@ impl PublishReceived {
     /// Returns [`SendPacketError::UnexpectedRelease`] if `PublishReceived` rejected
     /// the publish with a reason code of `0x80` or greater, or if the release is
     /// no longer registered.
+    /// Returns [`SendPacketError::Encode`] if the reason string or user properties
+    /// are invalid; `PublishRelease` is then sent without them and the publish still
+    /// completes.
     /// Completion releases the in-flight credit. Dropping the future after encoding
     /// does not retract the release packet.
     pub async fn release(mut self) -> Result<(), SendPacketError> {
@@ -1588,25 +1591,51 @@ mod tests {
         assert!(sink.is_open());
     }
 
-    /// STATEMENT: A `PUBREL` encoding failure is returned to the caller without writing a partial release packet.
+    /// STATEMENT: A `PUBREL` with invalid diagnostics is sent without them, so completion restores send credit.
     ///
     /// HOW:
-    /// - Receive a successful `PUBREC`, then set a release reason containing an invalid null character.
-    /// - Check the receive handle debug type, release the publish, and verify `MalformedPacket` and an empty peer buffer.
+    /// - Receive a `PUBREC`, then set a reason string or a user property containing a null character.
+    /// - Release the publish and assert `MalformedPacket`, or drop the handle.
+    /// - Assert the peer receives one plain `PUBREL` and a later `QoS 1` publish waits for send credit.
+    /// - Deliver `PUBCOMP` and assert the later publish is sent.
     #[ntex::test]
     async fn test_publish_release_encode_error() {
-        let (client, _io, shared, sink) = setup(1);
-        let mut send = pin!(sink.publish("a").send_exactly_once(Bytes::new()));
-        assert!(is_pending(&mut send).await);
-        let _ = client.read().await.unwrap();
-        shared.pkt_ack(rec(1)).unwrap();
-        let received = send.await.unwrap();
-        assert!(format!("{received:?}").contains("PublishReceived"));
-        assert_eq!(
-            received.reason("\0".into()).release().await,
-            Err(SendPacketError::Encode(EncodeError::MalformedPacket))
-        );
-        assert!(client.read_any().is_empty());
+        for (reason, release) in [(true, true), (true, false), (false, true), (false, false)] {
+            let (client, _io, shared, sink) = setup(1);
+            let mut send = pin!(sink.publish("a").send_exactly_once(Bytes::new()));
+            assert!(is_pending(&mut send).await);
+            let _ = client.read().await.unwrap();
+            shared.pkt_ack(rec(1)).unwrap();
+            let received = send.await.unwrap();
+            assert!(format!("{received:?}").contains("PublishReceived"));
+
+            let received = if reason {
+                received.reason("\0".into())
+            } else {
+                received.properties(|props| props.push(("k".into(), "\0".into())))
+            };
+            if release {
+                assert_eq!(
+                    received.release().await,
+                    Err(SendPacketError::Encode(EncodeError::MalformedPacket))
+                );
+            } else {
+                drop(received);
+            }
+            sleep(Millis(50)).await;
+            assert_eq!(client.read_any(), b"\x62\x04\x00\x01\x00\x00".as_ref());
+
+            let mut publish = pin!(sink.publish("b").send_at_least_once(Bytes::new()));
+            assert!(is_pending(&mut publish).await);
+            assert_eq!(sink.credit(), 0);
+            shared.pkt_ack(comp(1)).unwrap();
+            assert!(is_pending(&mut publish).await);
+            assert_eq!(
+                timeout(Millis(1000), client.read()).await.unwrap().unwrap(),
+                Bytes::from_static(b"\x32\x06\x00\x01b\x00\x02\x00")
+            );
+            assert!(sink.is_open());
+        }
     }
 
     /// STATEMENT: Sink handles and packet builders identify their types in debug output.
