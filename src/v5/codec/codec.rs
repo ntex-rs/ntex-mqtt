@@ -347,7 +347,8 @@ impl Decoder for Codec {
                     }
                     let payload_len = fixed.remaining_length - props_len;
                     let mut buf = src.split_to(props_len as usize);
-                    let publish = Publish::decode(&mut buf, fixed.first_byte, payload_len)?;
+                    let publish =
+                        Box::new(Publish::decode(&mut buf, fixed.first_byte, payload_len)?);
                     let ticket = self.tickets.issue(publish.qos);
 
                     let len = src.len() as u32;
@@ -1808,7 +1809,7 @@ mod tests {
         assert_eq!(pkt.properties.message_expiry_interval, Some(0));
         let mut buf = BytePages::default();
         codec
-            .encode(Encoded::Publish(pkt, Some(Bytes::new())), &mut buf)
+            .encode(Encoded::Publish(*pkt, Some(Bytes::new())), &mut buf)
             .unwrap();
         assert_eq!(&buf.freeze()[..], &publish[..]);
 

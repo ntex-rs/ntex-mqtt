@@ -617,7 +617,7 @@ mod tests {
                 ..Default::default()
             };
             pkt.properties.response_topic = response_topic.map(ByteString::from_static);
-            Decoded::Publish(pkt, Bytes::new(), 999, None)
+            Decoded::Publish(Box::new(pkt), Bytes::new(), 999, None)
         };
         let violation = |res: Result<Option<Packet>, DispatcherError<()>>| {
             let Err(DispatcherError::Protocol(MqttProtocolError::ProtocolViolation(err))) = res
@@ -706,12 +706,12 @@ mod tests {
     /// Build a complete empty publication with the chosen `QoS` and optional identifier.
     fn qos_publish(id: u16, qos: QoS, topic: &'static str) -> Decoded {
         Decoded::Publish(
-            codec::Publish {
+            Box::new(codec::Publish {
                 qos,
                 topic: ByteString::from_static(topic),
                 packet_id: NonZeroU16::new(id),
                 ..Default::default()
-            },
+            }),
             Bytes::new(),
             999,
             None,
@@ -870,14 +870,14 @@ mod tests {
     /// Build a duplicate publication with either complete or partially buffered payload.
     fn redelivery(id: u16, qos: QoS, chunked: bool) -> Decoded {
         Decoded::Publish(
-            codec::Publish {
+            Box::new(codec::Publish {
                 dup: true,
                 qos,
                 packet_id: NonZeroU16::new(id),
                 topic: ByteString::from_static("publish"),
                 payload_size: if chunked { 6 } else { 3 },
                 ..Default::default()
-            },
+            }),
             Bytes::from_static(b"abc"),
             999,
             None,
@@ -1117,11 +1117,11 @@ mod tests {
         // streamed payload below the high watermark
         let res = disp
             .call(Decoded::Publish(
-                codec::Publish {
+                Box::new(codec::Publish {
                     topic: ByteString::from_static("t"),
                     payload_size: 16,
                     ..Default::default()
-                },
+                }),
                 Bytes::from_static(b"ab"),
                 999,
                 None,

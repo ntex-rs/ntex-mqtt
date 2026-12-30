@@ -795,14 +795,14 @@ mod tests {
         payload: &'static [u8],
     ) -> Decoded {
         Decoded::Publish(
-            codec::Publish {
+            Box::new(codec::Publish {
                 dup,
                 retain: false,
                 qos,
                 topic: ByteString::from_static(topic),
                 packet_id: NonZeroU16::new(id),
                 payload_size,
-            },
+            }),
             Bytes::from_static(payload),
             999,
             None,

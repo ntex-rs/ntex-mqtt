@@ -319,7 +319,7 @@ mod tests {
             else {
                 panic!("expected a complete publish");
             };
-            assert_eq!(decoded, publish);
+            assert_eq!(*decoded, publish);
             assert_eq!(decoded_payload, payload);
             assert!(input.is_empty());
         }

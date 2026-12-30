@@ -35,7 +35,7 @@ pub enum Decoded {
     ///
     /// The arrival [`Ticket`] is issued for `QoS 1` and `QoS 2` publishes in decode order,
     /// dropping it skips the publish in the arrival order.
-    Publish(Publish, Bytes, u32, Option<Ticket>),
+    Publish(Box<Publish>, Bytes, u32, Option<Ticket>),
     /// Subsequent publish payload bytes; `true` marks the final chunk.
     PayloadChunk(Bytes, bool),
 }

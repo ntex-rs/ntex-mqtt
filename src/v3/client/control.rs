@@ -21,7 +21,7 @@ pub enum ProtocolMessage {
 
 impl ProtocolMessage {
     /// Wrap an unrouted publication with its payload and packet body size.
-    pub(super) fn publish(pkt: codec::Publish, pl: Payload, size: u32) -> Self {
+    pub(super) fn publish(pkt: Box<codec::Publish>, pl: Payload, size: u32) -> Self {
         ProtocolMessage::Publish(Publish(pkt, pl, size))
     }
 
@@ -53,7 +53,7 @@ impl ProtocolMessage {
 /// Read streamed payloads to completion before consuming this message; dropping an
 /// unread streamed payload can close the connection.
 #[derive(Debug)]
-pub struct Publish(codec::Publish, Payload, u32);
+pub struct Publish(Box<codec::Publish>, Payload, u32);
 
 impl Publish {
     #[inline]
@@ -121,14 +121,14 @@ impl Publish {
                 ProtocolMessageAck {
                     result: ProtocolMessageKind::PublishAck(id),
                 },
-                self.0,
+                *self.0,
             )
         } else {
             (
                 ProtocolMessageAck {
                     result: ProtocolMessageKind::Nothing,
                 },
-                self.0,
+                *self.0,
             )
         }
     }
