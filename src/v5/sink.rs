@@ -207,6 +207,11 @@ impl MqttSink {
     ///
     /// Only a client sink sends the packet; on a server sink
     /// [`SubscribeBuilder::send`] returns [`SendPacketError::NotAllowed`].
+    ///
+    /// The sink does not check whether the server supports wildcard or shared
+    /// subscriptions and subscription identifiers, the server may close the connection
+    /// if it does not. [`Client::packet`](super::client::Client::packet) shows what the
+    /// server supports.
     #[inline]
     #[allow(clippy::missing_panics_doc)]
     pub fn subscribe(&self, id: Option<NonZeroU32>) -> SubscribeBuilder {
@@ -251,6 +256,10 @@ impl fmt::Debug for MqttSink {
 ///
 /// A topic alias above the peer's Topic Alias Maximum is removed if the topic is present.
 /// If the topic is empty, sending fails with [`EncodeError::OverMaxTopicAlias`].
+///
+/// On a client sink, sending fails with [`EncodeError::QosNotSupported`] or
+/// [`EncodeError::RetainNotSupported`] if the server does not support the `QoS` or
+/// retained messages.
 pub struct PublishBuilder {
     /// Connection state retained for encoding, send credit, and acknowledgement tracking.
     shared: Rc<MqttShared>,

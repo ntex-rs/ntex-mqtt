@@ -58,6 +58,10 @@
 * v3, v5: Fix client sink sends and `ready()` waiting forever if the client is dropped,
   before or after it is started, or `into_inner()` is called. They now fail
 
+* v5: Client publishes above the server's `max_qos`, or retained if `retain_available`
+  is `false`, fail with the new `EncodeError::QosNotSupported` or `RetainNotSupported`,
+  previously the server closed the connection [MQTT-3.2.2-11, MQTT-3.2.2-14]
+
 ## [10.0.2] - 2026-11-17
 
 * Decode input received together with a keep-alive or frame-read timer expiry before
