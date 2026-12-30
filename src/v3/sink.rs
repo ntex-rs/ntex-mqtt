@@ -1,6 +1,7 @@
 use std::{cell::Cell, fmt, future::Future, future::ready, num::NonZeroU16, rc::Rc};
 
 use ntex_bytes::{ByteString, Bytes};
+use ntex_io::CloseReason;
 use ntex_util::{channel::pool, future::Either};
 
 use crate::v3::shared::{Ack, AckType, MqttShared, SendPermit};
@@ -89,6 +90,11 @@ impl MqttSink {
     #[inline]
     pub fn close(&self) {
         self.0.close();
+    }
+
+    /// Sets the close reason counted in the io metrics, the first one is kept.
+    pub(super) fn set_close_reason(&self, reason: CloseReason) {
+        self.0.set_close_reason(reason);
     }
 
     /// Aborts the MQTT connection immediately.

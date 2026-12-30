@@ -1,7 +1,7 @@
-use std::{fmt, marker::PhantomData, rc::Rc};
+use std::{cell::Cell, fmt, marker::PhantomData, rc::Rc};
 
 use ntex_error::Error;
-use ntex_io::IoBoxed;
+use ntex_io::{IoBoxed, IoRef};
 use ntex_net::connect::{self, Address, Connector};
 use ntex_service::cfg::{Cfg, SharedCfg};
 use ntex_service::{BindCtx, Ctx, IntoService, Service};
@@ -92,13 +92,19 @@ where
         let (addr, pkt) = req.into_parts();
         let cfg = ctx.st().get::<MqttServiceConfig>();
 
+        let io = Cell::new(None);
         timeout_checked(
             cfg.handshake_timeout,
-            self.connect_inner(addr, pkt, ctx, cfg),
+            self.connect_inner(addr, pkt, ctx, cfg, &io),
         )
         .await
         .map_err(|()| Error::from(MqttClientError::ConnectTimeout))
         .and_then(|res| res)
+        .inspect_err(|err| {
+            if let (Some(io), Some(reason)) = (io.take(), err.close_reason()) {
+                io.set_close_reason(reason);
+            }
+        })
     }
 }
 
@@ -115,12 +121,14 @@ where
         pkt: codec::Connect,
         ctx: Ctx<'_, Self, SharedCfg>,
         cfg: Cfg<MqttServiceConfig>,
+        io_ref: &Cell<Option<IoRef>>,
     ) -> Result<Client, Error<MqttClientError<codec::ConnectAck>>> {
         let io: IoBoxed = ctx
             .call(&self.connector, connect::Connect::new(addr))
             .await
             .map_err(Error::map_err)?
             .into();
+        io_ref.set(Some(io.get_ref()));
         let pool = self.pool.clone();
         let keepalive_timeout = pkt.keep_alive;
         let codec = codec::Codec::from_config(&cfg);
@@ -181,10 +189,10 @@ mod tests {
     use super::*;
     use ntex_bytes::BytesMut;
     use ntex_codec::Decoder;
-    use ntex_io::{Io, testing::IoTest};
-    use ntex_service::Pipeline;
+    use ntex_io::{CloseReason, Io, testing::IoTest};
+    use ntex_service::{Pipeline, fn_service};
     use ntex_util::time::{Millis, timeout};
-    use std::cell::{Cell, RefCell};
+    use std::cell::RefCell;
 
     struct Transport {
         io: RefCell<Option<IoBoxed>>,
@@ -290,5 +298,46 @@ mod tests {
             matches!(&*err, MqttClientError::Protocol(MqttProtocolError::ProtocolViolation(err))
             if matches!(err.inner, crate::error::ViolationInner::UnexpectedPacket { packet_type: crate::types::packet_type::PINGRESP, .. }))
         );
+    }
+
+    /// STATEMENT: A client connection closed because of an error has the matching close reason.
+    ///
+    /// HOW:
+    /// - Use preloaded peer input, a one-second handshake timeout, and a one-second keep-alive interval.
+    /// - Verify the reason of a handshake with an unexpected packet and of one without a response.
+    /// - Run connected clients and verify the reason after a missing `PINGRESP`.
+    #[ntex::test]
+    async fn test_close_reasons() {
+        for (input, reason) in [
+            (b"\xd0\x00".as_slice(), CloseReason::Decoder),
+            (b"", CloseReason::ReadTimeout),
+            (b"\x20\x02\x00\x00", CloseReason::KeepAlive),
+        ] {
+            let (peer, transport) = IoTest::create();
+            peer.remote_buffer_cap(1024);
+            peer.write(input);
+            let cfg = SharedCfg::new("test")
+                .add(MqttServiceConfig::new().set_handshake_timeout(Seconds(1)))
+                .build();
+            let io = Io::new(transport, cfg.clone());
+            let io_ref = io.get_ref();
+            let io = Cell::new(Some(io));
+            let connector = Pipeline::new(
+                cfg,
+                MqttConnector::new().connector(fn_service(
+                    async move |_: connect::Connect<&'static str>| {
+                        Ok::<_, Error<connect::ConnectError>>(io.take().unwrap())
+                    },
+                )),
+            );
+
+            let req = Connect::new("broker")
+                .client_id("unit")
+                .keep_alive(Seconds(1));
+            if let Ok(client) = connector.call(req).await {
+                timeout(Millis(5000), client.start_default()).await.unwrap();
+            }
+            assert_eq!(io_ref.close_reason(), Some(reason), "{input:?}");
+        }
     }
 }

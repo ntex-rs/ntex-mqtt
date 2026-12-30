@@ -3,7 +3,7 @@ use std::{cell::Cell, cell::RefCell, collections::VecDeque, fmt, num, rc::Rc};
 
 use ntex_bytes::{BytePages, Bytes, BytesMut};
 use ntex_codec::{Decoder, Encoder};
-use ntex_io::IoRef;
+use ntex_io::{CloseReason, IoRef};
 use ntex_util::{HashMap, channel::pool};
 
 use crate::error::{DecodeError, EncodeError, MqttProtocolError, PayloadError, SendPacketError};
@@ -190,6 +190,11 @@ impl MqttShared {
         }
         self.io.close();
         self.clear_queues();
+    }
+
+    /// Sets the close reason counted in the io metrics, the first one is kept.
+    pub(super) fn set_close_reason(&self, reason: CloseReason) {
+        self.io.set_close_reason(reason);
     }
 
     /// Terminates the transport immediately and fails pending sends without DISCONNECT.

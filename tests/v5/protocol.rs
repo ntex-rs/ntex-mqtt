@@ -571,3 +571,88 @@ async fn test_server_middleware() {
     });
     assert_counted(&srv, &count).await;
 }
+
+/// STATEMENT: A server connection closed because of an error, a timeout or a `DISCONNECT` has
+/// the matching close reason.
+///
+/// HOW:
+/// - Run the server over an in-memory transport with one-second connect and frame read
+///   timeouts.
+/// - Without a handshake, send nothing or a malformed packet.
+/// - After a handshake, send nothing during the keep-alive interval, an incomplete, a malformed
+///   or an unexpected packet, a publish whose handler fails, or `DISCONNECT`.
+/// - Compare the close reason of each connection once the server is done with it.
+#[ntex::test]
+async fn test_server_close_reasons() {
+    let connect_pkt = |keep_alive| {
+        let mut pkt = codec::Connect::default().client_id("user");
+        pkt.keep_alive = keep_alive;
+        Encoded::Packet(pkt.into())
+    };
+    let encode = |pkt| {
+        let mut buf = BytePages::default();
+        codec::Codec::default().encode(pkt, &mut buf).unwrap();
+        buf.freeze()
+    };
+    let malformed = Bytes::from_static(b"\x00\x00");
+    let publish = pkt_publish_to("err", QoS::AtLeastOnce, Some(1));
+
+    for (name, keep_alive, data, reason) in [
+        ("no connect", None, Bytes::new(), CloseReason::ReadTimeout),
+        (
+            "malformed connect",
+            None,
+            malformed.clone(),
+            CloseReason::Decoder,
+        ),
+        ("keep-alive", Some(1), Bytes::new(), CloseReason::KeepAlive),
+        (
+            "incomplete packet",
+            Some(0),
+            Bytes::from_static(b"\x32\x50\x00"),
+            CloseReason::ReadTimeout,
+        ),
+        ("malformed packet", Some(0), malformed, CloseReason::Decoder),
+        (
+            "second connect",
+            Some(0),
+            encode(connect_pkt(0)),
+            CloseReason::Decoder,
+        ),
+        (
+            "handler error",
+            Some(0),
+            encode(Encoded::Publish(publish, Some(Bytes::new()))),
+            CloseReason::Service,
+        ),
+        (
+            "disconnect",
+            Some(0),
+            encode(Encoded::Packet(codec::Disconnect::default().into())),
+            CloseReason::PeerGone,
+        ),
+    ] {
+        let (client, server) = IoTest::create();
+        client.remote_buffer_cap(1024);
+        let io = ntex::io::Io::new(
+            server,
+            SharedCfg::new("MQTT")
+                .add(IoConfig::new().set_frame_read_rate(Seconds(1), Seconds(1), 1024))
+                .add(MqttServiceConfig::new().set_connect_timeout(Seconds(1))),
+        );
+        let io_ref = io.get_ref();
+        let srv = Pipeline::new(
+            (),
+            MqttServer::new(async |_: Publish| Err::<PublishAck, _>(TestError)).build(connect),
+        );
+        let done = rt::spawn(async move { srv.call(io.boxed()).await.is_ok() });
+
+        if let Some(keep_alive) = keep_alive {
+            client.write(encode(connect_pkt(keep_alive)));
+            client.read().await.unwrap();
+        }
+        client.write(data);
+        timeout(Millis(5000), done).await.expect(name).unwrap();
+        assert_eq!(io_ref.close_reason(), Some(reason), "{name}");
+    }
+}

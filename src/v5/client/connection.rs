@@ -1,7 +1,7 @@
 use std::{cell::RefCell, fmt, marker, num::NonZeroU16, rc::Rc};
 
 use ntex_bytes::ByteString;
-use ntex_io::IoBoxed;
+use ntex_io::{CloseReason, IoBoxed};
 use ntex_router::{IntoPattern, Path, Router, RouterBuilder};
 use ntex_service::pipeline::{Pipeline, PipelineState};
 use ntex_service::{BindCtx, Ctx, IntoService, Service, cfg::Cfg, fn_service};
@@ -502,6 +502,7 @@ async fn keepalive_interval(sink: MqttSink, interval: Millis) {
             // the client closes the connection (MQTT 5.0, 3.1.2.10),
             // Keep Alive timeout reason code is sent by the server only
             log::debug!("PINGRESP is not received within {interval:?}, closing connection");
+            sink.set_close_reason(CloseReason::KeepAlive);
             sink.close_with_reason(codec::Disconnect {
                 reason_code: codec::DisconnectReasonCode::UnspecifiedError,
                 reason_string: Some(ByteString::from_static("Keep Alive timeout")),

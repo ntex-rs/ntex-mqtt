@@ -2,6 +2,7 @@ use std::{cell::Cell, cell::RefCell, marker::PhantomData, num, rc::Rc};
 
 use ntex_bytes::ByteString;
 use ntex_error::{Failure, IntoFailure};
+use ntex_io::CloseReason;
 use ntex_service::pipeline::PipelineState;
 use ntex_service::{BindCtx, Ctx, Service, ServiceFactory, cfg::Cfg};
 use ntex_util::services::buffer::{BufferService, BufferServiceError};
@@ -501,6 +502,7 @@ where
                     Err(SpecViolation::Disconnect_3_14_2_22.into())
                 } else {
                     self.inner.sink.is_disconnect_sent();
+                    self.inner.sink.set_close_reason(CloseReason::PeerGone);
                     self.inner.sink.close(None);
                     self.inner
                         .control(ProtocolMessage::remote_disconnect(*pkt, size), ctx)

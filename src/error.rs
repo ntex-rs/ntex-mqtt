@@ -1,6 +1,7 @@
 use std::{fmt, io, num::NonZeroU16};
 
 use ntex_error::Failure;
+use ntex_io::CloseReason;
 use ntex_util::future::Either;
 
 use crate::v5::codec::DisconnectReasonCode;
@@ -104,6 +105,36 @@ pub enum MqttProtocolError {
     /// Write backpressure timeout
     #[error("Write timeout")]
     WriteTimeout,
+}
+
+impl MqttProtocolError {
+    /// Returns the io close reason, violations are errors in the received data.
+    pub(crate) fn close_reason(&self) -> CloseReason {
+        match self {
+            MqttProtocolError::Decode(_) | MqttProtocolError::ProtocolViolation(_) => {
+                CloseReason::Decoder
+            }
+            MqttProtocolError::Encode(_) => CloseReason::Encoder,
+            MqttProtocolError::KeepAliveTimeout => CloseReason::KeepAlive,
+            MqttProtocolError::ReadTimeout => CloseReason::ReadTimeout,
+            MqttProtocolError::WriteTimeout => CloseReason::WriteTimeout,
+        }
+    }
+}
+
+impl<E> MqttError<E> {
+    /// Returns the io close reason of a failed handshake.
+    pub(crate) fn close_reason(&self) -> CloseReason {
+        match self {
+            MqttError::Connect(MqttConnectError::Protocol(err)) => err.close_reason(),
+            MqttError::Connect(MqttConnectError::Timeout) => CloseReason::ReadTimeout,
+            MqttError::Connect(MqttConnectError::Disconnected(None)) => CloseReason::PeerGone,
+            MqttError::Connect(MqttConnectError::Disconnected(Some(_))) => CloseReason::Io,
+            MqttError::Connect(MqttConnectError::Service(_))
+            | MqttError::Service(_)
+            | MqttError::HandlerInit(_) => CloseReason::Service,
+        }
+    }
 }
 
 /// Protocol violation error
@@ -517,6 +548,22 @@ pub enum MqttClientError<T: fmt::Debug> {
     /// Connect error
     #[error("Connect error: {}", _0)]
     Connect(#[from] ntex_net::connect::ConnectError),
+}
+
+impl<T: fmt::Debug> MqttClientError<T> {
+    /// Returns the io close reason of a failed handshake, `None` if the server
+    /// refused the connection.
+    pub(crate) fn close_reason(&self) -> Option<CloseReason> {
+        match self {
+            MqttClientError::Ack(_) => None,
+            MqttClientError::Protocol(err) => Some(err.close_reason()),
+            MqttClientError::ConnectTimeout => Some(CloseReason::ReadTimeout),
+            MqttClientError::Disconnected(None) => Some(CloseReason::PeerGone),
+            MqttClientError::Disconnected(Some(_)) | MqttClientError::Connect(_) => {
+                Some(CloseReason::Io)
+            }
+        }
+    }
 }
 
 impl<T: Clone + fmt::Debug> Clone for MqttClientError<T> {

@@ -3,12 +3,13 @@
 mod timer;
 
 use std::task::{Context, Poll, ready};
-use std::{cell::Cell, cell::RefCell, collections::VecDeque, future::Future, pin::Pin, rc::Rc};
+use std::{cell::Cell, cell::RefCell, collections::VecDeque, future::Future, io, pin::Pin, rc::Rc};
 
 use ntex_codec::{Decoder, Encoder};
-use ntex_io::{Decoded, IoBoxed, IoRef, IoStatusUpdate, RecvError};
+use ntex_io::{CloseReason, Decoded, IoBoxed, IoRef, IoStatusUpdate, RecvError};
 use ntex_service::{cfg::Configuration, pipeline::Pipeline, pipeline::PipelineCall};
-use ntex_util::{future::Either, future::select, spawn_detached, time::Seconds};
+use ntex_util::time::{Seconds, Sleep, sleep};
+use ntex_util::{channel::condition::Condition, future::Either, future::select, spawn_detached};
 
 use self::timer::{Timer, Timers};
 use crate::config::MqttServiceConfig;
@@ -18,9 +19,6 @@ use crate::error::{DecodeError, DispatcherError, EncodeError, MqttProtocolError}
 /// The response queue is released once it is empty and its capacity is above
 /// this number of slots.
 const QUEUE_SHRINK_CAP: usize = 16;
-
-/// Io waiter tag, in-flight service calls are cancelled once it is woken.
-const STOP_TAG: usize = 0x6d71_7474;
 
 /// Io waiter tag, woken once an outgoing streaming publish payload is complete
 /// or the connection is closed.
@@ -34,6 +32,8 @@ bitflags::bitflags! {
         const READY_ERR  = 0b0000_0001;
         /// Write backpressure state of the last `Control::wr` message
         const WR_ENABLED = 0b0000_0010;
+        /// The control service was ready to take the stop message
+        const STOP_TAKEN = 0b0000_0100;
     }
 }
 
@@ -151,6 +151,23 @@ where
     flags: Flags,
     /// Pending `Control::wr` call, messages are delivered one at a time
     wr_call: Option<ControlCall<Codec, E, Err>>,
+    /// Limits each wait before the control service takes the stop message
+    stop_timeout: Option<Sleep>,
+    /// Packet received before the io closed, waiting for the paused service
+    held: Option<Held<Request<Codec>>>,
+    /// Cancels spawned calls, it is notified after the service shutdown. Calls
+    /// are cancelled as well if the dispatcher is dropped
+    stopping: Condition,
+}
+
+/// Packet decoded after the io is closed while the service is paused.
+struct Held<T> {
+    /// Decoded packet or payload chunk.
+    item: T,
+    /// The item continues a partially read packet.
+    partial: bool,
+    /// Time the service has to take the item.
+    timeout: Sleep,
 }
 
 /// Shared result queue and stop reason retained by pending request calls.
@@ -236,6 +253,9 @@ where
                 keepalive_timeout,
                 flags: Flags::empty(),
                 wr_call: None,
+                stop_timeout: None,
+                held: None,
+                stopping: Condition::new(),
                 st: IoDispatcherState::Processing,
             },
         }
@@ -404,6 +424,10 @@ where
                     if ready!(inner.poll_service(cx)) == PollService::Continue {
                         continue;
                     }
+                    if let Some(held) = inner.held.take() {
+                        inner.call_service(cx, held.item);
+                        continue;
+                    }
                     // decode incoming bytes stream
                     match inner.io.poll_recv_decode(&inner.codec, cx) {
                         Ok(decoded) => {
@@ -451,37 +475,14 @@ where
                     }
                 }
                 // wait for the control service to handle the stop message
-                IoDispatcherState::Stop(ref mut fut) => {
-                    // service may rely on poll_ready for response results
-                    if !inner.flags.contains(Flags::READY_ERR)
-                        && let Poll::Ready(Err(_)) = inner.service.poll_ready(cx)
-                    {
-                        inner.flags.insert(Flags::READY_ERR);
-                    }
-
-                    // the stop message is delivered after the pending wr message
-                    if inner.wr_call.is_some() {
-                        inner.poll_wr(cx);
-                        if inner.wr_call.is_some() {
-                            return Poll::Pending;
-                        }
-                        continue;
-                    }
-
-                    let res = ready!(Pin::new(fut).poll(cx)).map(|item| {
-                        if let Some(item) = item {
-                            let _ = inner.io.encode(item, &inner.codec);
-                        }
-                    });
-                    inner.st = IoDispatcherState::Shutdown(Some(res));
-                }
+                IoDispatcherState::Stop(_) => ready!(inner.poll_stop(cx)),
                 // shutdown service
                 IoDispatcherState::Shutdown(ref mut res) => {
                     ready!(inner.service.poll_shutdown(cx));
                     log::trace!("{}: Service shutdown is completed, stop", inner.io.tag());
                     // cancel in-flight calls, the polled one is dropped as well,
                     // otherwise it runs until the io is closed
-                    inner.io.wake(STOP_TAG);
+                    inner.stopping.notify(());
                     drop(inner.state.response.take());
                     inner.st = IoDispatcherState::ShutdownIo(res.take());
                 }
@@ -491,21 +492,6 @@ where
                     return Poll::Ready(res.take().unwrap_or(Ok(())));
                 }
             }
-        }
-    }
-}
-
-impl<Codec, E, Err> Drop for DispatcherInner<Codec, E, Err>
-where
-    Codec: FrameState + 'static,
-    E: 'static,
-    Err: 'static,
-{
-    fn drop(&mut self) {
-        // io waiters are woken on disconnect only after the transport is torn
-        // down, cancel in-flight calls unless the shutdown already did
-        if !matches!(self.st, IoDispatcherState::ShutdownIo(_)) {
-            self.io.wake(STOP_TAG);
         }
     }
 }
@@ -520,6 +506,9 @@ where
 {
     /// Stops timers and sends the stop message to the control service.
     fn stop(&mut self, msg: Control<E>) {
+        if let Some(reason) = msg.close_reason() {
+            self.io.set_close_reason(reason);
+        }
         self.timers.active = Timer::Stopped;
         self.io.stop_timer();
         self.st = IoDispatcherState::Stop(self.control.call_static(msg));
@@ -527,9 +516,73 @@ where
 
     /// Shuts down the service and io without the stop message.
     fn shutdown_err(&mut self, err: Err) {
+        self.io.set_close_reason(CloseReason::Service);
         self.timers.active = Timer::Stopped;
         self.io.stop_timer();
         self.st = IoDispatcherState::Shutdown(Some(Err(err)));
+    }
+
+    /// Delivers the stop message to the control service, after the pending
+    /// write backpressure message.
+    ///
+    /// Completes once the phase may have changed. The io shutdown timeout limits
+    /// the wait for the pending message and for the readiness of the control
+    /// service, it does not limit the handling of the stop message.
+    fn poll_stop(&mut self, cx: &mut Context<'_>) -> Poll<()> {
+        // service may rely on poll_ready for response results
+        if !self.flags.contains(Flags::READY_ERR)
+            && let Poll::Ready(Err(_)) = self.service.poll_ready(cx)
+        {
+            self.flags.insert(Flags::READY_ERR);
+        }
+
+        if self.wr_call.is_some() {
+            self.poll_wr(cx);
+            if self.wr_call.is_some() {
+                ready!(self.poll_stop_timeout(cx));
+                log::error!(
+                    "{}: Write backpressure message is not handled in time, cancel",
+                    self.io.tag()
+                );
+                self.wr_call = None;
+            }
+            self.stop_timeout = None;
+            return Poll::Ready(());
+        }
+
+        // the call takes the message once the service is ready
+        if !self.flags.contains(Flags::STOP_TAKEN) && self.control.poll_ready(cx).is_ready() {
+            self.flags.insert(Flags::STOP_TAKEN);
+        }
+        let IoDispatcherState::Stop(ref mut fut) = self.st else {
+            return Poll::Ready(());
+        };
+        let res = match Pin::new(fut).poll(cx) {
+            Poll::Ready(res) => res.map(|item| {
+                if let Some(item) = item {
+                    let _ = self.io.encode(item, &self.codec);
+                }
+            }),
+            Poll::Pending if self.flags.contains(Flags::STOP_TAKEN) => return Poll::Pending,
+            Poll::Pending => {
+                ready!(self.poll_stop_timeout(cx));
+                log::error!(
+                    "{}: Control service is not ready for the stop message, shutdown",
+                    self.io.tag()
+                );
+                Ok(())
+            }
+        };
+        self.st = IoDispatcherState::Shutdown(Some(res));
+        Poll::Ready(())
+    }
+
+    /// Completes once the current wait of the stop message takes longer than
+    /// the io shutdown timeout.
+    fn poll_stop_timeout(&mut self, cx: &mut Context<'_>) -> Poll<()> {
+        self.stop_timeout
+            .get_or_insert_with(|| sleep(self.io.cfg().shutdown_timeout()))
+            .poll_elapsed(cx)
     }
 
     /// Enters output flushing, starts its deadline, and reports the backpressure transition.
@@ -627,13 +680,13 @@ where
             let state = self.state.clone();
             // the dispatcher is not stopped yet, register the waiter now
             // so a wake before the first poll of the task is not missed
-            let stopping = st.waiter(STOP_TAG).into_static();
+            let stopping = self.stopping.wait();
             let _ = stopping.poll_ready(cx);
 
             spawn_detached(async move {
                 let item = match select(fut, stopping).await {
                     Either::Left(item) => item,
-                    Either::Right(()) => Ok(None),
+                    Either::Right(_) => Ok(None),
                 };
                 if state.complete(item, response_idx, &st, &codec) {
                     st.notify_dispatcher();
@@ -672,15 +725,18 @@ where
         // service is not ready, or the response queue is full. The rest of
         // a partially read frame is read while the queue is full, such as
         // the payload of a streaming publish that its handler waits for
-        let ready =
-            if !self.codec.is_partial() && self.state.is_full(self.state.queue.borrow().len()) {
-                Poll::Pending
-            } else {
-                match self.service.poll_ready(cx) {
-                    Poll::Ready(Ok(())) if control.is_pending() => Poll::Pending,
-                    ready => ready,
-                }
-            };
+        let partial = match self.held {
+            Some(ref held) => held.partial,
+            None => self.codec.is_partial(),
+        };
+        let ready = if !partial && self.state.is_full(self.state.queue.borrow().len()) {
+            Poll::Pending
+        } else {
+            match self.service.poll_ready(cx) {
+                Poll::Ready(Ok(())) if control.is_pending() => Poll::Pending,
+                ready => ready,
+            }
+        };
         let msg = match ready {
             Poll::Ready(Ok(())) => return Poll::Ready(PollService::Ready),
             Poll::Pending => match ready!(self.poll_read_pause(cx)) {
@@ -722,7 +778,7 @@ where
             // stopped sending cannot make progress while service is not ready,
             // unless read items are waiting
             Poll::Pending if self.io.is_read_eof() && self.io.with_read_dst(|b| b.is_empty()) => {
-                IoStatusUpdate::PeerGone(None)
+                return Poll::Ready(Some(Control::peer_gone(None)));
             }
             Poll::Pending => return Poll::Pending,
         };
@@ -731,18 +787,46 @@ where
             // only the write timer can be armed during pause
             IoStatusUpdate::Timeout => self.handle_timeout().err().map(Control::proto),
             IoStatusUpdate::PeerGone(err) => {
-                log::trace!(
-                    "{}: Peer is gone during pause, stopping dispatcher: {:?}",
-                    self.io.tag(),
-                    err
-                );
-                Some(Control::peer_gone(err))
+                log::trace!("{}: Peer is gone during pause: {:?}", self.io.tag(), err);
+                Some(ready!(self.poll_held(err, cx)))
             }
             IoStatusUpdate::WriteBackpressure => {
                 self.enter_backpressure(cx);
                 None
             }
         })
+    }
+
+    /// Waits for the paused service to take the packets received before the io
+    /// closed, returns the stop message once the wait is over.
+    ///
+    /// The service has the io shutdown timeout to take each packet, handlers
+    /// that hold the pause may never complete. The wait is over at once if no
+    /// complete packet is left, no more input can arrive.
+    fn poll_held(&mut self, err: Option<io::Error>, cx: &mut Context<'_>) -> Poll<Control<E>> {
+        if self.held.is_none() {
+            let partial = self.codec.is_partial();
+            let item = match self.io.poll_recv_decode(&self.codec, cx) {
+                Ok(decoded) => decoded.item,
+                Err(RecvError::Decoder(err)) => {
+                    return Poll::Ready(Control::proto(MqttProtocolError::Decode(err)));
+                }
+                Err(RecvError::PeerGone(err)) => return Poll::Ready(Control::peer_gone(err)),
+                Err(RecvError::Timeout | RecvError::WriteBackpressure) => None,
+            };
+            let Some(item) = item else {
+                return Poll::Ready(Control::peer_gone(err));
+            };
+            self.held = Some(Held {
+                item,
+                partial,
+                timeout: sleep(self.io.cfg().shutdown_timeout()),
+            });
+        }
+        if let Some(held) = &self.held {
+            ready!(held.timeout.poll_elapsed(cx));
+        }
+        Poll::Ready(Control::peer_gone(err))
     }
 
     /// Updates incomplete-frame accounting and selects a read deadline after decoding.
@@ -3712,6 +3796,176 @@ mod tests {
         }
     }
 
+    /// STATEMENT: Requests received before the io closed are dispatched once a full queue has room.
+    ///
+    /// HOW:
+    /// - Send four one-byte requests with a two-entry queue limit and gated handlers, then terminate the io.
+    /// - Verify the dispatcher keeps waiting with two started handlers.
+    /// - Release the gate and verify all four requests were dispatched before the dispatcher completed.
+    #[ntex::test]
+    async fn queued_requests_after_io_closed() {
+        let (client, server) = Io::create();
+        client.remote_buffer_cap(1024);
+        let calls = Rc::new(RefCell::new(Vec::new()));
+        let gate = Condition::new();
+        let (disp, io) = Dispatcher::new_debug(
+            nio::Io::new(server, max_queue_cfg(2)),
+            ByteCodec,
+            gate_srv(calls.clone(), gate.clone()),
+            ctl_srv(),
+        );
+        let done = spawn_disp(disp);
+        client.write("abcd");
+        sleep(Millis(25)).await;
+
+        io.terminate();
+        sleep(Millis(300)).await;
+        assert_eq!(&calls.borrow()[..], ["a", "b"]);
+        assert!(!done.get());
+
+        gate.notify_and_lock(());
+        assert_stops("gate is open", &done).await;
+        assert_eq!(&calls.borrow()[..], ["a", "b", "c", "d"]);
+    }
+
+    /// STATEMENT: The wait for a paused service after the io closed is limited, and skipped without a complete packet.
+    ///
+    /// HOW:
+    /// - Fill a one-entry queue with a call that never completes, followed by a complete or an incomplete four-byte packet.
+    /// - Terminate the io and check after 300 ms: the dispatcher waits only for the complete packet.
+    /// - Verify the dispatcher completes in both cases without dispatching the second packet.
+    #[ntex::test]
+    async fn queued_requests_wait_is_limited() {
+        for (data, waits) in [("12345678", true), ("123456", false)] {
+            let (client, server) = Io::create();
+            client.remote_buffer_cap(1024);
+            let calls = Rc::new(RefCell::new(Vec::new()));
+            let gate = Condition::new();
+            let (disp, io) = Dispatcher::new_debug(
+                nio::Io::new(server, max_queue_cfg(1)),
+                BytesLenCodec(4),
+                gate_srv(calls.clone(), gate.clone()),
+                ctl_srv(),
+            );
+            let done = spawn_disp(disp);
+            client.write(data);
+            sleep(Millis(25)).await;
+
+            io.terminate();
+            sleep(Millis(300)).await;
+            assert_eq!(done.get(), !waits, "{data}");
+            assert_stops(data, &done).await;
+            assert_eq!(&calls.borrow()[..], ["1234"], "{data}");
+        }
+    }
+
+    /// STATEMENT: The rest of a streamed packet received before the io closed is dispatched while the queue is full.
+    ///
+    /// HOW:
+    /// - Fill a two-entry queue with `a` and the first part `p` of a streamed packet, whose handler makes the service not ready.
+    /// - Terminate the io with the last part `c` still buffered, then make the service ready again.
+    /// - Verify `c` is dispatched although both handlers are still pending.
+    #[ntex::test]
+    async fn queued_payload_after_io_closed() {
+        /// Service with pending calls, it is not ready after the first part of a packet.
+        struct Srv {
+            /// Blocks readiness until the test clears it.
+            busy: Rc<Cell<bool>>,
+            /// Started calls in order.
+            calls: Rc<RefCell<Vec<Bytes>>>,
+            /// Invalidates cached readiness once `busy` is set.
+            changed: ntex_service::ReadyNotifier,
+        }
+
+        impl Service<(), Bytes> for Srv {
+            type Res = Option<Bytes>;
+            type Error = DispatcherError<()>;
+
+            fn bind(&self, ctx: ntex_service::BindCtx<'_>) {
+                ctx.subscribe(&self.changed);
+            }
+
+            async fn ready(&self, _: Ctx<'_, Self, ()>) -> Result<(), Self::Error> {
+                while self.busy.get() {
+                    sleep(Millis(5)).await;
+                }
+                Ok(())
+            }
+
+            async fn call(
+                &self,
+                msg: Bytes,
+                _: Ctx<'_, Self, ()>,
+            ) -> Result<Option<Bytes>, Self::Error> {
+                if msg == "p" {
+                    self.busy.set(true);
+                    self.changed.notify();
+                }
+                self.calls.borrow_mut().push(msg);
+                std::future::pending().await
+            }
+        }
+
+        let (client, server) = Io::create();
+        client.remote_buffer_cap(1024);
+        let busy = Rc::new(Cell::new(false));
+        let calls = Rc::new(RefCell::new(Vec::new()));
+        let (disp, io) = Dispatcher::new_debug(
+            nio::Io::new(server, max_queue_cfg(2)),
+            ChunkCodec::default(),
+            Srv {
+                busy: busy.clone(),
+                calls: calls.clone(),
+                changed: ntex_service::ReadyNotifier::new(),
+            },
+            ctl_srv(),
+        );
+        let done = spawn_disp(disp);
+        client.write("apc");
+        sleep(Millis(25)).await;
+        io.terminate();
+        sleep(Millis(50)).await;
+        assert_eq!(&calls.borrow()[..], ["a", "p"]);
+
+        busy.set(false);
+        assert_stops("service is ready", &done).await;
+        assert_eq!(&calls.borrow()[..], ["a", "p", "c"]);
+    }
+
+    /// STATEMENT: Running calls are not cancelled when the io closes, they can finish while the stop message is handled.
+    ///
+    /// HOW:
+    /// - Use calls taking 1200 ms and a control service that handles the stop message for 1500 ms, both longer than the
+    ///   one-second io shutdown timeout.
+    /// - Start three calls and terminate the io.
+    /// - Await dispatcher completion and verify all three calls finished.
+    #[ntex::test]
+    async fn running_calls_after_io_closed() {
+        let (client, server) = Io::create();
+        client.remote_buffer_cap(1024);
+        let finished = Rc::new(Cell::new(0));
+        let finished2 = finished.clone();
+        let (disp, io) = Dispatcher::new_debug(
+            nio::Io::new(server, SharedCfg::new("DBG").add(IoConfig::new())),
+            ByteCodec,
+            fn_service(async move |_: Bytes| {
+                sleep(Millis(1200)).await;
+                finished2.set(finished2.get() + 1);
+                Ok::<_, DispatcherError<()>>(None)
+            }),
+            fn_service(async move |_: Control<()>| {
+                sleep(Millis(1500)).await;
+                Ok::<_, ()>(None)
+            }),
+        );
+        let done = spawn_disp(disp);
+        client.write("123");
+        sleep(Millis(25)).await;
+        io.terminate();
+        assert_stops("stop is handled", &done).await;
+        assert_eq!(finished.get(), 3);
+    }
+
     /// STATEMENT: Output flush and shutdown can progress when a request simultaneously invalidates readiness and enables backpressure.
     ///
     /// HOW:
@@ -3892,24 +4146,78 @@ mod tests {
         assert_eq!(&ctl.log.borrow()[..], &["wr1", "wr1-done", "wr0"]);
     }
 
+    /// Waits until the one second write timeout stops the dispatcher.
+    async fn wait_write_timeout(io: &nio::IoRef) {
+        sleep(Millis(900)).await;
+        assert!(wait_until(|| io.close_reason() == Some(CloseReason::WriteTimeout)).await);
+    }
+
     /// STATEMENT: Stop control handling waits for a pending write-backpressure control call.
     ///
     /// HOW:
-    /// - Gate `wr(true)` and let a one-second write timeout expire while peer writes remain blocked.
-    /// - Verify no stop message is logged until the gate opens, then verify enabled handling completes before the stop message.
+    /// - Gate `wr(true)` and wait until the one-second write timeout stops the dispatcher.
+    /// - Verify no stop is logged after another 100 ms, then open the gate and verify `wr(true)` completes before stop.
     #[ntex::test]
     async fn test_wr_before_stop() {
         let gate = Condition::new();
         let ctl = WrCtl::new(Some(gate.clone()));
-        let (_client, _io, _rx) = wr_dispatcher(ctl.clone(), Seconds(1));
+        let (_client, io, _rx) = wr_dispatcher(ctl.clone(), Seconds(1));
 
         // write timeout stops the dispatcher while wr(true) is pending
-        sleep(Millis(2500)).await;
+        wait_write_timeout(&io).await;
+        sleep(Millis(100)).await;
         assert_eq!(&ctl.log.borrow()[..], &["wr1"]);
 
         gate.notify(());
         assert!(wait_until(|| ctl.log.borrow().len() == 3).await);
         assert_eq!(&ctl.log.borrow()[..], &["wr1", "wr1-done", "stop"]);
+    }
+
+    /// STATEMENT: A write-backpressure control call that never completes does not prevent the stop message.
+    ///
+    /// HOW:
+    /// - Gate `wr(true)` forever and wait until the one-second write timeout stops the dispatcher.
+    /// - Verify the stop message is delivered within the following two seconds without completing `wr(true)`.
+    /// - Verify the dispatcher completes.
+    #[ntex::test]
+    async fn test_stop_cancels_stuck_wr() {
+        let ctl = WrCtl::new(Some(Condition::new()));
+        let (_client, io, rx) = wr_dispatcher(ctl.clone(), Seconds(1));
+
+        wait_write_timeout(&io).await;
+        assert_eq!(&ctl.log.borrow()[..], &["wr1"]);
+
+        sleep(Millis(900)).await;
+        assert!(wait_until(|| ctl.log.borrow().len() == 2).await);
+        assert_eq!(&ctl.log.borrow()[..], &["wr1", "stop"]);
+        assert_eq!(timeout(Millis(3000), rx).await.unwrap(), Ok(Ok(())));
+    }
+
+    /// STATEMENT: The dispatcher shuts down if the control service is never ready for the stop message.
+    ///
+    /// HOW:
+    /// - Start with a control service that stays busy and terminate the io.
+    /// - Verify the dispatcher still waits after 300 ms and completes within the helper's timeout.
+    #[ntex::test]
+    async fn test_stop_control_never_ready() {
+        let (_client, server) = Io::create();
+        let (disp, io) = Dispatcher::new_debug(
+            nio::Io::new(server, SharedCfg::new("DBG").add(IoConfig::new())),
+            ByteCodec,
+            fn_service(async move |_: Bytes| Ok::<_, DispatcherError<()>>(None)),
+            Ctl {
+                busy: Rc::new(Cell::new(true)),
+                gate: Rc::default(),
+                fail: false,
+                changed: ntex_service::ReadyNotifier::new(),
+            },
+        );
+        let done = spawn_disp(disp);
+        sleep(Millis(25)).await;
+        io.terminate();
+        sleep(Millis(300)).await;
+        assert!(!done.get());
+        assert_stops("control is not ready", &done).await;
     }
 
     /// STATEMENT: Responses returned by write-backpressure control handlers are encoded onto the connection.
@@ -3936,16 +4244,18 @@ mod tests {
     /// HOW:
     /// - Make `wr(false)` fail after a large response enables backpressure, then allow the peer to drain output.
     /// - Verify the dispatcher returns `Err(())` and the control log contains enable, enable completion, and disable but no stop.
+    /// - Verify the close reason is `CloseReason::Service`.
     #[ntex::test]
     async fn test_wr_error() {
         let mut ctl = WrCtl::new(None);
         ctl.fail = true;
-        let (client, _io, rx) = wr_dispatcher(ctl.clone(), Seconds::ZERO);
+        let (client, io, rx) = wr_dispatcher(ctl.clone(), Seconds::ZERO);
         assert!(wait_until(|| ctl.log.borrow().len() == 2).await);
 
         client.remote_buffer_cap(1024 * 1024);
         assert_eq!(timeout(Millis(1000), rx).await.unwrap().unwrap(), Err(()));
         assert_eq!(&ctl.log.borrow()[..], &["wr1", "wr1-done", "wr0"]);
+        assert_eq!(io.close_reason(), Some(CloseReason::Service));
     }
 
     /// Readiness gate for one filter direction, retaining the latest task to wake on changes.

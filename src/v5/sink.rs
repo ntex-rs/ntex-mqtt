@@ -2,6 +2,7 @@ use std::num::{NonZeroU16, NonZeroU32};
 use std::{cell::Cell, fmt, future::Future, future::ready, rc::Rc};
 
 use ntex_bytes::{ByteString, Bytes};
+use ntex_io::CloseReason;
 use ntex_util::{channel::pool, future::Either};
 
 use super::codec::{self, EncodeLtd};
@@ -87,6 +88,11 @@ impl MqttSink {
             let permit = self.0.wait_send_ready();
             Either::Right(async move { permit.await.is_ok() })
         }
+    }
+
+    /// Sets the close reason counted in the io metrics, the first one is kept.
+    pub(super) fn set_close_reason(&self, reason: CloseReason) {
+        self.0.set_close_reason(reason);
     }
 
     /// Aborts the MQTT connection immediately.

@@ -33,6 +33,21 @@
   connection. A larger alias is removed if the topic is present, otherwise sending
   fails with the new `EncodeError::OverMaxTopicAlias` [MQTT-3.3.2-9, MQTT-3.3.2-11]
 
+* v3, v5: Packets received before the connection closed are no longer dropped if reading
+  is paused, for example by `set_max_queue`. The service has the io shutdown timeout to
+  become ready for each of them. Publishes are handled according to
+  `set_handle_qos_after_disconnect`
+
+* v3, v5: Running handlers are no longer cancelled as soon as the connection closes,
+  they can finish until `Control::Stop` is handled. Broken since 9.1.0
+
+* v3, v5: Fix a connection that never stops if the `Control::WrBackpressure` handler does
+  not complete. The handler is cancelled after the io shutdown timeout and `Control::Stop`
+  is delivered
+
+* v3, v5: Set the io close reason for timeouts, protocol and service errors, failed
+  handshakes and a received `DISCONNECT`
+
 ## [10.0.2] - 2026-11-17
 
 * Decode input received together with a keep-alive or frame-read timer expiry before

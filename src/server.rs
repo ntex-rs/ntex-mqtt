@@ -104,40 +104,12 @@ where
     async fn call(&self, req: Req, ctx: Ctx<'_, Self, St>) -> Result<Self::Res, Self::Error> {
         let (state, req) = req.unpack();
 
-        // try to read Version, buffer may already contain info
-        let res = match req.decode(&VersionCodec) {
-            Ok(res) => res,
-            Err(e) => return Err(reject_version(&req, e).await),
-        };
-        if let Some(ver) = res {
-            match ver {
-                ProtocolVersion::MQTT3 => ctx.call(&self.v3, State { req, state }).await,
-                ProtocolVersion::MQTT5 => ctx.call(&self.v5, State { req, state }).await,
-            }
-        } else {
-            let fut = async {
-                match req.recv(&VersionCodec).await {
-                    Ok(ver) => Ok(ver),
-                    Err(Either::Left(e)) => Err(reject_version(&req, e).await),
-                    Err(Either::Right(e)) => {
-                        Err(MqttError::Connect(MqttConnectError::Disconnected(Some(e))))
-                    }
-                }
-            };
-
-            let cfg = req.cfg().ctx().get::<MqttServiceConfig>();
-
-            match select(&mut Deadline::new(cfg.protocol_version_timeout), fut).await {
-                Either::Left(()) => Err(MqttError::Connect(MqttConnectError::Timeout)),
-                Either::Right(Ok(Some(ver))) => match ver {
-                    ProtocolVersion::MQTT3 => ctx.call(&self.v3, State { req, state }).await,
-                    ProtocolVersion::MQTT5 => ctx.call(&self.v5, State { req, state }).await,
-                },
-                Either::Right(Ok(None)) => {
-                    Err(MqttError::Connect(MqttConnectError::Disconnected(None)))
-                }
-                Either::Right(Err(e)) => Err(e),
-            }
+        let ver = read_version(&req)
+            .await
+            .inspect_err(|err| req.set_close_reason(err.close_reason()))?;
+        match ver {
+            ProtocolVersion::MQTT3 => ctx.call(&self.v3, State { req, state }).await,
+            ProtocolVersion::MQTT5 => ctx.call(&self.v5, State { req, state }).await,
         }
     }
 
@@ -145,6 +117,33 @@ where
     async fn shutdown(&self, ctx: Ctx<'_, Self, St>) {
         ctx.shutdown(&self.v3).await;
         ctx.shutdown(&self.v5).await;
+    }
+}
+
+/// Read the protocol version of the CONNECT packet within the configured timeout.
+async fn read_version<E>(io: &IoBoxed) -> Result<ProtocolVersion, MqttError<E>> {
+    // try to read Version, buffer may already contain info
+    match io.decode(&VersionCodec) {
+        Ok(Some(ver)) => return Ok(ver),
+        Ok(None) => (),
+        Err(e) => return Err(reject_version(io, e).await),
+    }
+
+    let fut = async {
+        match io.recv(&VersionCodec).await {
+            Ok(Some(ver)) => Ok(ver),
+            Ok(None) => Err(MqttError::Connect(MqttConnectError::Disconnected(None))),
+            Err(Either::Left(e)) => Err(reject_version(io, e).await),
+            Err(Either::Right(e)) => {
+                Err(MqttError::Connect(MqttConnectError::Disconnected(Some(e))))
+            }
+        }
+    };
+
+    let cfg = io.cfg().ctx().get::<MqttServiceConfig>();
+    match select(&mut Deadline::new(cfg.protocol_version_timeout), fut).await {
+        Either::Left(()) => Err(MqttError::Connect(MqttConnectError::Timeout)),
+        Either::Right(res) => res,
     }
 }
 
@@ -197,7 +196,7 @@ impl<St, Req, Err> Service<St, Req> for DefaultProtoSrv<Err> {
 /// Unit tests for protocol selection, rejection, and detection deadlines.
 #[cfg(test)]
 mod tests {
-    use ntex_io::{Io, testing::IoTest};
+    use ntex_io::{CloseReason, Io, testing::IoTest};
     use ntex_service::{Pipeline, cfg::SharedCfg};
     use ntex_util::time::{Millis, sleep};
 
@@ -308,15 +307,17 @@ mod tests {
     ///
     /// HOW:
     /// - Keep the test peer open without writing data and use a 100-millisecond detection timeout.
-    /// - Assert that the server returns `MqttConnectError::Timeout`.
+    /// - Assert that the server returns `MqttConnectError::Timeout` and closes with `CloseReason::ReadTimeout`.
     #[ntex::test]
     async fn test_version_timeout() {
         let (_client, io, srv) = setup(Millis(100));
+        let io_ref = io.get_ref();
         let res = srv.call(((), io)).await;
         assert!(matches!(
             res,
             Err(MqttError::Connect(MqttConnectError::Timeout))
         ));
+        assert_eq!(io_ref.close_reason(), Some(CloseReason::ReadTimeout));
     }
 
     /// STATEMENT: Closing before sending CONNECT is reported as an orderly handshake disconnection.
