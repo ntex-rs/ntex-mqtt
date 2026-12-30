@@ -133,22 +133,19 @@ where
         Ok(RouterService {
             default,
             handlers,
-            router: self.router.clone(),
-            aliases: RefCell::new(HashMap::default()),
+            router: TopicRouter::new(self.router.clone()),
         })
     }
 }
 
-/// Per-session topic router with handler services and cached alias routing paths.
+/// Per-session topic router with handler services.
 pub struct RouterService<AppSt, Err> {
-    /// Compiled patterns selecting resource handler indices.
-    router: ntex_router::Router<usize>,
-    /// Fallback handler for unmatched topics and aliases without cached routes.
+    /// Topic routes selecting resource handler indices.
+    router: TopicRouter,
+    /// Fallback handler for unmatched topics.
     default: HandlerService<AppSt, Err>,
     /// Instantiated resource services indexed by the compiled routes.
     handlers: Vec<HandlerService<AppSt, Err>>,
-    /// Session-local topic aliases caching a matched handler and captured routing path.
-    aliases: RefCell<HashMap<NonZeroU16, (usize, Path<ByteString>)>>,
 }
 
 impl<AppSt, Err> fmt::Debug for RouterService<AppSt, Err> {
@@ -183,43 +180,97 @@ impl<AppSt, Err: 'static> Service<Session<AppSt>, Publish> for RouterService<App
         ctx.shutdown(&self.default).await;
     }
 
-    #[allow(clippy::await_holding_refcell_ref)]
     async fn call(
         &self,
         mut req: Publish,
         ctx: Ctx<'_, Self, Session<AppSt>>,
     ) -> Result<Self::Res, Self::Error> {
-        if !req.publish_topic().is_empty() {
-            if let Some((idx, _info)) = self.router.recognize(req.topic_mut()) {
-                // save info for topic alias
-                if let Some(alias) = req.packet().properties.topic_alias {
-                    self.aliases
-                        .borrow_mut()
-                        .insert(alias, (*idx, req.topic().clone()));
-                }
-                return ctx.call(&self.handlers[*idx], req).await;
-            }
+        if let Some(idx) = self.router.recognize(&mut req) {
+            ctx.call(&self.handlers[idx], req).await
+        } else {
+            ctx.call(&self.default, req).await
         }
-        // handle publish with topic alias
-        else if let Some(ref alias) = req.packet().properties.topic_alias {
-            let aliases = self.aliases.borrow();
-            if let Some(item) = aliases.get(alias) {
-                let idx = item.0;
-                *req.topic_mut() = item.1.clone();
-                drop(aliases);
-                return ctx.call(&self.handlers[idx], req).await;
-            }
-            log::error!("Unknown topic alias: {alias:?}");
-        }
-        ctx.call(&self.default, req).await
     }
 }
 
-/// Unit tests for router formatting and handler shutdown propagation.
+/// Topic routes of one connection, reusing the matches of aliased topics.
+pub(super) struct TopicRouter {
+    /// Compiled patterns returning handler indices.
+    router: ntex_router::Router<usize>,
+    /// Handler index and matched routing path of the last topic matched for each alias.
+    aliases: RefCell<HashMap<NonZeroU16, (usize, Path<ByteString>)>>,
+}
+
+impl TopicRouter {
+    pub(super) fn new(router: ntex_router::Router<usize>) -> Self {
+        TopicRouter {
+            router,
+            aliases: RefCell::new(HashMap::default()),
+        }
+    }
+
+    /// Returns the handler index for a publish and stores captured parameters in its routing path.
+    ///
+    /// The dispatcher has already resolved the topic alias, it is only a cache key here.
+    pub(super) fn recognize(&self, req: &mut Publish) -> Option<usize> {
+        let topic = req.topic();
+        // an outer router or middleware can skip a prefix or add segments, a cached path
+        // would replace them
+        let unprocessed = topic.is_empty() && topic.path().len() == topic.get_ref().len();
+
+        let Some(alias) = req.packet().properties.topic_alias.filter(|_| unprocessed) else {
+            return self.router.recognize(req.topic_mut()).map(|(idx, _)| *idx);
+        };
+
+        let mut aliases = self.aliases.borrow_mut();
+        if let Some((idx, path)) = aliases.get(&alias)
+            && path.get_ref() == req.topic().get_ref()
+        {
+            *req.topic_mut() = path.clone();
+            return Some(*idx);
+        }
+
+        let (idx, _) = self.router.recognize(req.topic_mut())?;
+        let mut path = req.topic().clone();
+        // do not keep the read buffer in memory
+        path.get_mut().trimdown();
+        aliases.insert(alias, (*idx, path));
+        Some(*idx)
+    }
+}
+
+/// Unit tests for router formatting, topic alias caching and handler shutdown propagation.
 #[cfg(test)]
 mod tests {
+    use ntex_bytes::Bytes;
+
     use super::*;
-    use crate::v5::codec::PublishAckReason;
+    use crate::{payload::Payload, v5::codec, v5::codec::PublishAckReason};
+
+    /// Creates a `QoS 0` publish with a resolved topic, zero `alias` means no topic alias.
+    fn publish(topic: impl Into<ByteString>, alias: u16) -> Publish {
+        let pkt = codec::Publish {
+            dup: false,
+            retain: false,
+            qos: codec::QoS::AtMostOnce,
+            topic: topic.into(),
+            packet_id: None,
+            payload_size: 0,
+            properties: codec::PublishProperties {
+                topic_alias: NonZeroU16::new(alias),
+                ..Default::default()
+            },
+        };
+        Publish::new(pkt, Payload::default(), 0)
+    }
+
+    /// Creates topic routes for `sensor/{id}` with index 0 and `status` with index 1.
+    fn topic_router() -> TopicRouter {
+        let mut router = ntex_router::Router::builder();
+        router.path("sensor/{id}", 0);
+        router.path("status", 1);
+        TopicRouter::new(router.build())
+    }
 
     /// STATEMENT: Router debug output identifies the MQTT 5 router type.
     ///
@@ -259,7 +310,7 @@ mod tests {
         use ntex_io::{Io, testing::IoTest};
         use ntex_service::{Pipeline, cfg::SharedCfg, fn_factory};
 
-        use crate::v5::{MqttSink, codec, shared::MqttShared};
+        use crate::v5::{MqttSink, shared::MqttShared};
 
         let (_client, server) = IoTest::create();
         let io = Io::new(server, SharedCfg::new("DBG"));
@@ -287,16 +338,16 @@ mod tests {
         assert_eq!(count.get(), 2);
     }
 
-    /// STATEMENT: Topic aliases preserve captured routing parameters, can be rebound, and unknown aliases use the fallback.
+    /// STATEMENT: Publishes with a topic alias are routed by their current topic.
     ///
     /// HOW:
-    /// - Register an alias on a parameterized route and send an empty-topic publish using it.
-    /// - Rebind the alias to another topic and verify both handler selection and captured values.
-    /// - Send an unknown alias, an unmatched topic, and an empty topic without an alias; check fallback responses.
+    /// - Repeat an alias on a parameterized route and check the handler and the captured value.
+    /// - Rebind the alias to another value, another route, an unmatched topic and back.
+    /// - Send the same topics with another alias and without an alias.
     /// - Check the instantiated service identifies its type in debug output.
     #[ntex::test]
     async fn test_topic_alias_routing() {
-        use crate::v5::{MqttSink, codec, shared::MqttShared};
+        use crate::v5::{MqttSink, shared::MqttShared};
         use ntex_io::{Io, testing::IoTest};
         use ntex_service::{Pipeline, cfg::SharedCfg};
 
@@ -324,30 +375,88 @@ mod tests {
         let svc = Pipeline::new(ses.clone(), service);
         for (topic, alias, expected) in [
             ("sensor/42", 1, "42"),
-            ("", 1, "42"),
+            ("sensor/42", 1, "42"),
+            ("sensor/7", 1, "7"),
             ("status", 1, "status"),
-            ("", 1, "status"),
-            ("", 2, "fallback"),
+            ("status", 1, "status"),
+            ("unmatched", 1, "fallback"),
+            ("status", 1, "status"),
+            ("sensor/42", 2, "42"),
+            ("sensor/42", 0, "42"),
             ("unmatched", 0, "fallback"),
-            ("", 0, "fallback"),
         ] {
-            let pkt = codec::Publish {
-                dup: false,
-                retain: false,
-                qos: codec::QoS::AtMostOnce,
-                topic: topic.into(),
-                packet_id: None,
-                payload_size: 0,
-                properties: codec::PublishProperties {
-                    topic_alias: NonZeroU16::new(alias),
-                    ..Default::default()
-                },
-            };
-            let ack = svc
-                .call(Publish::new(pkt, crate::payload::Payload::default(), 0))
-                .await
-                .unwrap();
+            let ack = svc.call(publish(topic, alias)).await.unwrap();
             assert_eq!(ack.reason_string.as_deref(), Some(expected));
         }
+    }
+
+    /// STATEMENT: A repeated topic alias reuses the stored match, including captured parameters.
+    ///
+    /// HOW:
+    /// - Match an aliased topic, then change the handler index stored for its alias.
+    /// - Check that the same alias and topic return the changed index and the captured value.
+    /// - Check that another alias, no alias, and another topic are matched against the routes.
+    #[test]
+    fn test_topic_alias_reuses_match() {
+        let router = topic_router();
+        let alias = NonZeroU16::new(1).unwrap();
+        assert_eq!(router.recognize(&mut publish("sensor/42", 1)), Some(0));
+        router.aliases.borrow_mut().get_mut(&alias).unwrap().0 = 9;
+
+        let mut req = publish("sensor/42", 1);
+        assert_eq!(router.recognize(&mut req), Some(9));
+        assert_eq!(req.topic().get("id"), Some("42"));
+
+        assert_eq!(router.recognize(&mut publish("sensor/42", 2)), Some(0));
+        assert_eq!(router.recognize(&mut publish("sensor/42", 0)), Some(0));
+        assert_eq!(router.recognize(&mut publish("sensor/7", 1)), Some(0));
+    }
+
+    /// STATEMENT: A stored match does not replace a routing path changed before the router.
+    ///
+    /// HOW:
+    /// - Store a match for an alias, then match the same topic with a segment that is already set.
+    ///   Check that each publish keeps its own segment.
+    /// - Match a topic with a skipped prefix, then the same alias and topic without skipping it.
+    ///   Check that only the first one matches.
+    #[test]
+    fn test_topic_alias_changed_path() {
+        let router = topic_router();
+        assert_eq!(router.recognize(&mut publish("sensor/42", 1)), Some(0));
+        for tenant in ["a", "b"] {
+            let mut req = publish("sensor/42", 1);
+            req.topic_mut().add_static("tenant", tenant);
+            assert_eq!(router.recognize(&mut req), Some(0));
+            assert_eq!(req.topic().get("tenant"), Some(tenant));
+            assert_eq!(req.topic().get("id"), Some("42"));
+        }
+
+        let mut req = publish("eu/sensor/42", 2);
+        req.topic_mut().skip(3);
+        assert_eq!(router.recognize(&mut req), Some(0));
+        assert_eq!(router.recognize(&mut publish("eu/sensor/42", 2)), None);
+    }
+
+    /// STATEMENT: A stored match does not keep the read buffer of its publish in memory.
+    ///
+    /// HOW:
+    /// - Match an aliased topic that is a view into a larger buffer and too long to be stored inline.
+    /// - Check that the stored topic is equal but is not a view into that buffer.
+    #[test]
+    fn test_topic_alias_releases_read_buffer() {
+        let topic = format!("sensor/{}", "x".repeat(64));
+        let mut buf = topic.clone().into_bytes();
+        buf.resize(4096, 0);
+        let buf = Bytes::from(buf);
+        let view = ByteString::try_from(buf.slice(..topic.len())).unwrap();
+        assert_eq!(view.as_ptr(), buf.as_ptr());
+
+        let router = topic_router();
+        assert_eq!(router.recognize(&mut publish(view, 1)), Some(0));
+
+        let aliases = router.aliases.borrow();
+        let (_, path) = &aliases[&NonZeroU16::new(1).unwrap()];
+        assert_eq!(path.get_ref().as_str(), topic);
+        assert_ne!(path.get_ref().as_ptr(), buf.as_ptr());
     }
 }

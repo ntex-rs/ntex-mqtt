@@ -72,6 +72,10 @@
   `PacketIdInUse` if an id was still in use after the ids wrapped at 65535, or was set
   with `packet_id()`
 
+* v5: `Router` and `ClientRouter` reuse the matched route of a topic alias, previously it
+  was stored but never used. Topics longer than 23 bytes no longer keep their read
+  buffer in memory
+
 ## [10.0.2] - 2026-11-17
 
 * Decode input received together with a keep-alive or frame-read timer expiry before
