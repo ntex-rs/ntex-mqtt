@@ -311,6 +311,7 @@ where
             false,
             self.pool.clone(),
         ));
+        let guard = service::SinkGuard::new(shared.clone());
 
         // read first packet
         let packet = match timeout_checked(cfg.connect_timeout, io.recv(&shared.codec))
@@ -366,6 +367,7 @@ where
                     ack.io
                         .encode(mqtt::Encoded::Packet(pkt), &ack.shared.codec)?;
 
+                    guard.disarm();
                     Ok((ack.io, ack.shared.clone(), session, ack.keepalive))
                 } else {
                     let pkt = mqtt::Packet::ConnectAck(mqtt::ConnectAck {

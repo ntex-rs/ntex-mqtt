@@ -287,6 +287,7 @@ where
         let codec = mqtt::Codec::from_config(&cfg);
 
         let shared = Rc::new(MqttShared::new(io.get_ref(), codec, self.pool.clone()));
+        let guard = service::SinkGuard::new(shared.clone());
         shared.set_max_qos(cfg.max_qos);
         shared.set_receive_max(cfg.max_receive);
         shared.set_topic_alias_max(cfg.max_topic_alias);
@@ -390,6 +391,7 @@ where
                         &shared.codec,
                     )?;
 
+                    guard.disarm();
                     Ok((ack.io, shared.clone(), session, Seconds(keep_alive)))
                 } else {
                     log::trace!("Failed to complete Connect: {:#?}", ack.packet);

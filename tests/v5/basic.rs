@@ -1257,6 +1257,63 @@ async fn test_handshake_invalid_will_topic() -> std::io::Result<()> {
     Ok(())
 }
 
+/// STATEMENT: Sends started by the handshake service fail if the handshake does not complete.
+///
+/// HOW:
+/// - Start a readiness wait and a QoS 1 publish from the handshake service, both wait for send
+///   credit.
+/// - Refuse the connection, return a service error, or drop the connection future.
+/// - Assert that the wait returns `false` and the publish fails.
+#[ntex::test]
+async fn test_failed_handshake_releases_sink() {
+    for stage in ["refused", "error", "dropped"] {
+        let failed = Rc::new(Cell::new(0));
+        let failed2 = failed.clone();
+        let srv = MqttServer::new(async |p: Publish| Ok::<_, TestError>(p.ack())).build(
+            async move |msg: Connect| {
+                let (sink, cnt) = (msg.sink(), failed2.clone());
+                rt::spawn(async move {
+                    let ready = sink.ready().await;
+                    cnt.set(cnt.get() + usize::from(!ready));
+                });
+                let (sink, cnt) = (msg.sink(), failed2.clone());
+                rt::spawn(async move {
+                    let res = sink.publish("test").send_at_least_once(Bytes::new()).await;
+                    cnt.set(cnt.get() + usize::from(res.is_err()));
+                });
+                sleep(Millis(25)).await;
+                assert_eq!(failed2.get(), 0);
+                match stage {
+                    "refused" => Ok(msg.failed::<St>(codec::ConnectAckReason::NotAuthorized)),
+                    "error" => Err(TestError),
+                    _ => std::future::pending().await,
+                }
+            },
+        );
+
+        let (client, server) = IoTest::create();
+        client.remote_buffer_cap(1024);
+        server.remote_buffer_cap(1024);
+        let client = ntex::io::Io::new(client, SharedCfg::default());
+        let pkt = codec::Connect::default().client_id("user");
+        client
+            .send(Encoded::Packet(pkt.into()), &codec::Codec::default())
+            .await
+            .unwrap();
+
+        let server = ntex::io::Io::new(server, SharedCfg::default());
+        let srv = Pipeline::new((), srv);
+        let res = timeout(Millis(250), srv.call(server.boxed())).await;
+        assert_eq!(res.is_err(), stage == "dropped");
+        assert!(!matches!(res, Ok(Ok(()))));
+        assert!(
+            poll_until(|| failed.get() == 2).await,
+            "{stage}: {} of 2 sends failed",
+            failed.get()
+        );
+    }
+}
+
 /// STATEMENT: Subscription and unsubscription sends are allowed on client sinks but not server
 /// sinks.
 ///
