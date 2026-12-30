@@ -6,9 +6,10 @@ use crate::{error, types::QoS, v5::codec};
 
 /// MQTT protocol–related messages.
 ///
-/// The protocol-message service is always called with these messages one at a time.
-/// Up to 16 pending messages are buffered. Other types of messages may be
-/// handled out of order.
+/// The protocol-message service is called with these messages one at a time, up to
+/// 16 pending messages are buffered. Only [`Ping`](Self::Ping) does not wait, the
+/// service can be called with it while it handles another message. Other types of
+/// messages may be handled out of order.
 #[derive(Debug)]
 pub enum ProtocolMessage {
     /// `Auth` packet from a client

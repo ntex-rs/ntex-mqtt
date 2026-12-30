@@ -519,6 +519,72 @@ async fn test_ping() -> std::io::Result<()> {
     Ok(())
 }
 
+/// STATEMENT: A ping response does not wait for a running subscribe handler, subscriptions
+/// are still handled one at a time.
+///
+/// HOW:
+/// - Send two subscriptions and a ping, the subscribe handler waits until the ping is handled.
+/// - Assert the ping response arrives before both acknowledgments, and the second
+///   subscription starts after the first one is done.
+#[ntex::test]
+async fn test_ping_during_subscribe() {
+    let log = Arc::new(Mutex::new(Vec::new()));
+    let log2 = log.clone();
+
+    let srv = server::test_server(async move |_| {
+        let log = log2.clone();
+        MqttServer::new(async |p: Publish| Ok::<_, TestError>(p.ack()))
+            .protocol(async move |msg| match msg {
+                ProtocolMessage::Ping(msg) => {
+                    log.lock().unwrap().push("ping");
+                    Ok(msg.ack())
+                }
+                ProtocolMessage::Subscribe(msg) => {
+                    log.lock().unwrap().push("subscribe");
+                    while !log.lock().unwrap().contains(&"ping") {
+                        sleep(Millis(10)).await;
+                    }
+                    log.lock().unwrap().push("done");
+                    Ok::<_, TestError>(msg.ack())
+                }
+                _ => Ok(msg.disconnect()),
+            })
+            .build(connect)
+    });
+
+    let (io, codec) = handshake(&srv).await;
+    for id in [1, 2] {
+        io.encode(
+            Encoded::Packet(Packet::Subscribe(codec::Subscribe {
+                packet_id: pid(id),
+                id: None,
+                user_properties: Default::default(),
+                topic_filters: vec![(
+                    ByteString::from_static("a"),
+                    sub_opts(QoS::AtLeastOnce, false),
+                )],
+            })),
+            &codec,
+        )
+        .unwrap();
+    }
+    io.encode(Encoded::Packet(Packet::PingRequest), &codec)
+        .unwrap();
+
+    let recv = async || {
+        let pkt = timeout(Millis(2000), io.recv(&codec)).await;
+        packet(pkt.expect("packet is not received").unwrap().unwrap())
+    };
+    assert_eq!(recv().await, Packet::PingResponse);
+    for id in [1, 2] {
+        assert!(matches!(recv().await, Packet::SubscribeAck(ack) if ack.packet_id == pid(id)));
+    }
+    assert_eq!(
+        *log.lock().unwrap(),
+        ["subscribe", "ping", "done", "subscribe", "done"]
+    );
+}
+
 /// STATEMENT: Disabling problem information omits acknowledgment properties and reason strings.
 ///
 /// HOW:
@@ -1578,8 +1644,8 @@ async fn test_handshake_rejected() {
 /// STATEMENT: Packets following a disconnect in the same buffered write are ignored.
 ///
 /// HOW:
-/// - Buffer a disconnect followed by authentication, subscription, unsubscription, and publish
-///   packets.
+/// - Buffer a disconnect followed by ping, authentication, subscription, unsubscription, and
+///   publish packets.
 /// - Assert closure without acknowledgments, no publish-handler calls, and only the disconnect
 ///   in the protocol log.
 #[ntex::test]
@@ -1619,6 +1685,7 @@ async fn test_packets_after_disconnect() {
     // the packets are written at once, the server decodes them all
     for pkt in [
         Encoded::Packet(Packet::Disconnect(Box::default())),
+        Encoded::Packet(Packet::PingRequest),
         Encoded::Packet(Packet::Auth(Box::new(codec::Auth {
             auth_method: Some(ByteString::from_static("m")),
             ..Default::default()

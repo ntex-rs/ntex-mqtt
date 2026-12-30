@@ -175,8 +175,8 @@ where
     #[must_use]
     /// Service to handle protocol control messages.
     ///
-    /// All control messages are processed sequentially, max number of buffered
-    /// control packets is 16.
+    /// Control messages are processed sequentially, max number of buffered
+    /// control packets is 16. Pings do not wait for a running message.
     pub fn protocol<F, Srv>(self, service: F) -> MqttServer<St, AppSt, Err, Pub, Srv, M>
     where
         F: IntoServiceFactory<Srv, Session<AppSt>, ProtocolMessage>,

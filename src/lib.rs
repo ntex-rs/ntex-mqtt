@@ -43,6 +43,8 @@ mod inflight;
 mod io;
 /// Streaming publish payload delivery and flow control.
 mod payload;
+/// Ordering of protocol messages passed to the application service.
+mod protocol;
 /// Ordered queue of acknowledged sends waiting for send credit.
 mod send_queue;
 /// Protocol detection and combined v3.1.1/v5 server dispatch.

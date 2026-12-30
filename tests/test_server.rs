@@ -1153,6 +1153,69 @@ async fn test_client_keepalive() -> std::io::Result<()> {
     Ok(())
 }
 
+/// STATEMENT: A ping response does not wait for a running subscribe handler, subscriptions
+/// are still handled one at a time.
+///
+/// HOW:
+/// - Send two subscriptions and a ping, the subscribe handler waits until the ping is handled.
+/// - Assert the ping response arrives before both acknowledgments, and the second
+///   subscription starts after the first one is done.
+#[ntex::test]
+async fn test_ping_during_subscribe() {
+    let log = Arc::new(Mutex::new(Vec::new()));
+    let log2 = log.clone();
+
+    let srv = server::test_server(async move |_| {
+        let log = log2.clone();
+        MqttServer::new(async |_| Ok::<_, TestError>(()))
+            .protocol(async move |msg| match msg {
+                ProtocolMessage::Ping(msg) => {
+                    log.lock().unwrap().push("ping");
+                    Ok(msg.ack())
+                }
+                ProtocolMessage::Subscribe(msg) => {
+                    log.lock().unwrap().push("subscribe");
+                    while !log.lock().unwrap().contains(&"ping") {
+                        sleep(Millis(10)).await;
+                    }
+                    log.lock().unwrap().push("done");
+                    Ok::<_, TestError>(msg.ack())
+                }
+                _ => Ok(msg.disconnect()),
+            })
+            .build(connect)
+    });
+
+    let (io, codec) = handshake(&srv).await;
+    for id in [1, 2] {
+        io.encode(
+            Encoded::Packet(Packet::Subscribe {
+                packet_id: pid(id),
+                topic_filters: vec![(ByteString::from_static("a"), QoS::AtLeastOnce)],
+            }),
+            &codec,
+        )
+        .unwrap();
+    }
+    io.encode(Encoded::Packet(Packet::PingRequest), &codec)
+        .unwrap();
+
+    assert_eq!(
+        recv_pkt(&io, &codec).await,
+        Decoded::Packet(Packet::PingResponse, 0)
+    );
+    for id in [1, 2] {
+        assert!(matches!(
+            recv_pkt(&io, &codec).await,
+            Decoded::Packet(Packet::SubscribeAck { packet_id, .. }, _) if packet_id == pid(id)
+        ));
+    }
+    assert_eq!(
+        *log.lock().unwrap(),
+        ["subscribe", "ping", "done", "subscribe", "done"]
+    );
+}
+
 /// Builds an empty QoS 1 publish for `topic` with the supplied packet identifier.
 fn qos1_publish(topic: &'static str, id: u16) -> Encoded {
     Encoded::Publish(
