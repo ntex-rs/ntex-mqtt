@@ -1257,16 +1257,94 @@ async fn test_handshake_invalid_will_topic() -> std::io::Result<()> {
     Ok(())
 }
 
+/// STATEMENT: A will above the limits of the accepted `CONNACK` is rejected with the matching
+/// reason and the server's limits.
+///
+/// HOW:
+/// - Connect with wills below, at, and above the default limits and limits set by `with()`.
+/// - Remove the will from the packet in the handshake service; the received will still counts.
+/// - Assert the complete failed `CONNACK` and connection closure, or a successful `CONNACK`.
+#[ntex::test]
+async fn test_handshake_will_limits() -> std::io::Result<()> {
+    use codec::ConnectAckReason::{QosNotSupported, RetainNotSupported};
+    use error::SpecViolation::{Will_3_2_2_12, Will_3_2_2_13};
+
+    let qos_err = Some((QosNotSupported, Will_3_2_2_12));
+    let retain_err = Some((RetainNotSupported, Will_3_2_2_13));
+
+    for (qos, retain, limits, expected) in [
+        // default limits
+        (QoS::AtLeastOnce, true, None, None),
+        (QoS::ExactlyOnce, false, None, qos_err),
+        // raised and lowered max qos
+        (QoS::ExactlyOnce, true, Some((QoS::ExactlyOnce, true)), None),
+        (
+            QoS::AtLeastOnce,
+            false,
+            Some((QoS::AtMostOnce, true)),
+            qos_err,
+        ),
+        // retain is not available
+        (QoS::AtMostOnce, false, Some((QoS::AtMostOnce, false)), None),
+        (
+            QoS::AtMostOnce,
+            true,
+            Some((QoS::ExactlyOnce, false)),
+            retain_err,
+        ),
+    ] {
+        let srv = server::test_server(async move |_| {
+            MqttServer::new(async |p: Publish| Ok::<_, TestError>(p.ack())).build(
+                async move |mut msg: Connect| {
+                    msg.packet_mut().last_will = None;
+                    Ok::<_, TestError>(msg.ack(St).with(|ack| {
+                        if let Some((max_qos, retain_available)) = limits {
+                            ack.max_qos = max_qos;
+                            ack.retain_available = retain_available;
+                        }
+                    }))
+                },
+            )
+        });
+
+        let ctx = format!("{qos:?} retain:{retain} {limits:?}");
+        let (io, codec) = connect_will(&srv, qos, retain).await;
+        let Packet::ConnectAck(ack) = packet(io.recv(&codec).await.unwrap().unwrap()) else {
+            panic!("{ctx}")
+        };
+        let Some((reason_code, err)) = expected else {
+            assert_eq!(ack.reason_code, codec::ConnectAckReason::Success, "{ctx}");
+            continue;
+        };
+        let (max_qos, retain_available) = limits.unwrap_or((QoS::AtLeastOnce, true));
+        assert_eq!(
+            *ack,
+            codec::ConnectAck {
+                reason_code,
+                max_qos,
+                retain_available,
+                reason_string: Some(ByteString::from(err.to_string())),
+                ..Default::default()
+            },
+            "{ctx}"
+        );
+        assert!(io.recv(&codec).await.unwrap().is_none(), "{ctx}");
+    }
+
+    Ok(())
+}
+
 /// STATEMENT: Sends started by the handshake service fail if the handshake does not complete.
 ///
 /// HOW:
 /// - Start a readiness wait and a QoS 1 publish from the handshake service, both wait for send
 ///   credit.
-/// - Refuse the connection, return a service error, or drop the connection future.
+/// - Accept a connection with a will above the maximum QoS, refuse the connection, return a
+///   service error, or drop the connection future.
 /// - Assert that the wait returns `false` and the publish fails.
 #[ntex::test]
 async fn test_failed_handshake_releases_sink() {
-    for stage in ["refused", "error", "dropped"] {
+    for stage in ["will", "refused", "error", "dropped"] {
         let failed = Rc::new(Cell::new(0));
         let failed2 = failed.clone();
         let srv = MqttServer::new(async |p: Publish| Ok::<_, TestError>(p.ack())).build(
@@ -1284,7 +1362,8 @@ async fn test_failed_handshake_releases_sink() {
                 sleep(Millis(25)).await;
                 assert_eq!(failed2.get(), 0);
                 match stage {
-                    "refused" => Ok(msg.failed::<St>(codec::ConnectAckReason::NotAuthorized)),
+                    "will" => Ok(msg.ack(St)),
+                    "refused" => Ok(msg.failed(codec::ConnectAckReason::NotAuthorized)),
                     "error" => Err(TestError),
                     _ => std::future::pending().await,
                 }
@@ -1295,7 +1374,8 @@ async fn test_failed_handshake_releases_sink() {
         client.remote_buffer_cap(1024);
         server.remote_buffer_cap(1024);
         let client = ntex::io::Io::new(client, SharedCfg::default());
-        let pkt = codec::Connect::default().client_id("user");
+        let mut pkt = codec::Connect::default().client_id("user");
+        pkt.last_will = Some(last_will(QoS::ExactlyOnce, false));
         client
             .send(Encoded::Packet(pkt.into()), &codec::Codec::default())
             .await

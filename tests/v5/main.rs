@@ -115,6 +115,37 @@ async fn connect_raw(srv: &server::TestServer) -> (ntex::io::Io, codec::Codec) {
     (io, codec)
 }
 
+/// Builds a will for `will/topic` with the supplied QoS and retain.
+fn last_will(qos: QoS, retain: bool) -> codec::LastWill {
+    codec::LastWill {
+        qos,
+        retain,
+        topic: ByteString::from_static("will/topic"),
+        message: Bytes::from_static(b"bye"),
+        will_delay_interval_sec: None,
+        correlation_data: None,
+        message_expiry_interval: None,
+        content_type: None,
+        user_properties: Default::default(),
+        is_utf8_payload: None,
+        response_topic: None,
+    }
+}
+
+/// Opens a raw connection and sends a connect packet with a will of the supplied QoS and retain.
+async fn connect_will(
+    srv: &server::TestServer,
+    qos: QoS,
+    retain: bool,
+) -> (ntex::io::Io, codec::Codec) {
+    let io = srv.connect().await.unwrap();
+    let codec = codec::Codec::default();
+    let mut pkt = codec::Connect::default().client_id("user");
+    pkt.last_will = Some(last_will(qos, retain));
+    io.send(Encoded::Packet(pkt.into()), &codec).await.unwrap();
+    (io, codec)
+}
+
 /// Opens a raw connection and consumes the first handshake response.
 async fn handshake(srv: &server::TestServer) -> (ntex::io::Io, codec::Codec) {
     let (io, codec) = connect_raw(srv).await;

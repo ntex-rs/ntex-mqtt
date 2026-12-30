@@ -24,7 +24,7 @@ use super::control::{ProtocolMessage, ProtocolMessageAck};
 use super::default::{ControlFactory, DefaultProtoSrv, InFlightService};
 use super::publish::{Publish, PublishAck};
 use super::shared::{MqttShared, MqttSinkPool};
-use super::{MqttSink, Session, ToPublishAck, dispatcher::factory};
+use super::{MqttSink, QoS, Session, ToPublishAck, dispatcher::factory};
 
 /// Type-erased session control factory with MQTT errors and normalized initialization failures.
 type ControlPipeline<AppSt, E, Err> =
@@ -326,20 +326,14 @@ where
                 }
                 shared.set_peer_topic_alias_max(connect.topic_alias_max);
                 if let Err(err) = check_will(&connect) {
-                    log::info!("{}: {err}", io.tag());
-                    let pkt = Packet::ConnectAck(Box::new(mqtt::ConnectAck {
+                    let ack = mqtt::ConnectAck {
                         reason_code: mqtt::ConnectAckReason::ProtocolError,
-                        reason_string: Some(ByteString::from_static(err.as_str())),
                         ..Default::default()
-                    }));
-                    log::trace!("Sending failed handshake ack: {pkt:#?}");
-                    if io.encode(Encoded::Packet(pkt), &shared.codec).is_ok() {
-                        let _ = io.shutdown().await;
-                    }
-                    return Err(MqttError::Connect(MqttConnectError::Protocol(
-                        MqttProtocolError::spec(err),
-                    )));
+                    };
+                    return Err(reject_will(&io, &shared.codec, err, ack).await);
                 }
+                // the application can change the packet
+                let will = connect.last_will.as_ref().map(|w| (w.qos, w.retain));
                 let keep_alive = connect.keep_alive;
                 let peer_receive_max = connect.receive_max.map(NonZero::get);
                 if connect.session_expiry_interval_secs == 0 {
@@ -353,8 +347,20 @@ where
                     .map_err(|e| MqttError::Connect(MqttConnectError::Service(e)))?;
 
                 if let Some(session) = ack.session {
-                    log::trace!("Sending: {:#?}", ack.packet);
                     let shared = ack.shared;
+
+                    if let Some((qos, retain)) = will
+                        && let Err((err, reason_code)) = check_will_limits(qos, retain, &ack.packet)
+                    {
+                        let pkt = mqtt::ConnectAck {
+                            reason_code,
+                            max_qos: ack.packet.max_qos,
+                            retain_available: ack.packet.retain_available,
+                            ..Default::default()
+                        };
+                        return Err(reject_will(&ack.io, &shared.codec, err, pkt).await);
+                    }
+                    log::trace!("Sending: {:#?}", ack.packet);
 
                     shared.set_max_qos(ack.packet.max_qos);
                     shared.set_receive_max(ack.packet.receive_max.get());
@@ -446,6 +452,46 @@ fn check_will(connect: &mqtt::Connect) -> Result<(), SpecViolation> {
         return Err(SpecViolation::Will_3_3_2_14);
     }
     Ok(())
+}
+
+/// Checks the will against the limits of the accepted `CONNACK`.
+///
+/// Enforces [MQTT-3.2.2-12] and [MQTT-3.2.2-13] (MQTT 5.0, 3.2.2.3.4 and 3.2.2.3.5).
+fn check_will_limits(
+    qos: QoS,
+    retain: bool,
+    ack: &mqtt::ConnectAck,
+) -> Result<(), (SpecViolation, mqtt::ConnectAckReason)> {
+    if qos > ack.max_qos {
+        Err((
+            SpecViolation::Will_3_2_2_12,
+            mqtt::ConnectAckReason::QosNotSupported,
+        ))
+    } else if retain && !ack.retain_available {
+        Err((
+            SpecViolation::Will_3_2_2_13,
+            mqtt::ConnectAckReason::RetainNotSupported,
+        ))
+    } else {
+        Ok(())
+    }
+}
+
+/// Sends the failed `CONNACK` for an invalid will and closes the connection.
+async fn reject_will<E>(
+    io: &IoBoxed,
+    codec: &mqtt::Codec,
+    err: SpecViolation,
+    mut ack: mqtt::ConnectAck,
+) -> MqttError<E> {
+    log::info!("{}: {err}", io.tag());
+    ack.reason_string = Some(ByteString::from_static(err.as_str()));
+    let pkt = Packet::ConnectAck(Box::new(ack));
+    log::trace!("Sending failed handshake ack: {pkt:#?}");
+    if io.encode(Encoded::Packet(pkt), codec).is_ok() {
+        let _ = io.shutdown().await;
+    }
+    MqttError::Connect(MqttConnectError::Protocol(MqttProtocolError::spec(err)))
 }
 
 /// Decodes the first packet while retaining the `CONNECT` protocol level.

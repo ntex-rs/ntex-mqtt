@@ -273,6 +273,11 @@ impl<St> ConnectAck<St> {
     ///
     /// Its negotiated limits are applied to the accepted connection. An explicit
     /// `server_keepalive_sec` takes precedence over [`Self::keep_alive`].
+    ///
+    /// The connection is rejected if the will of the received `CONNECT` packet exceeds
+    /// `max_qos`, or is retained while `retain_available` is `false`. The session is
+    /// dropped without `Control::Stop`, check the will before the connection is accepted
+    /// if that needs a cleanup.
     pub fn with(mut self, f: impl FnOnce(&mut codec::ConnectAck)) -> Self {
         f(&mut self.packet);
         self
