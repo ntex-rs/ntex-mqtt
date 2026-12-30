@@ -83,6 +83,12 @@
 * v3, v5: Fix an overflow panic in debug builds if more than 65535 publishes are handled
   at once on a connection without limits
 
+* v3, v5: Server answers `PINGREQ` while another protocol message is being handled. A slow
+  subscribe handler delayed `PINGRESP`, and the client could close the connection. The
+  protocol service can now be called with `Ping` while it handles another message
+
+* v5: Server ignores `PINGREQ` received after `DISCONNECT`
+
 ## [10.0.2] - 2026-11-17
 
 * Decode input received together with a keep-alive or frame-read timer expiry before

@@ -3,13 +3,13 @@ use std::{cell::Cell, cell::RefCell, marker::PhantomData, num, rc::Rc};
 use ntex_bytes::ByteString;
 use ntex_error::{Failure, IntoFailure};
 use ntex_io::CloseReason;
-use ntex_service::pipeline::PipelineState;
 use ntex_service::{BindCtx, Ctx, Service, ServiceFactory, cfg::Cfg};
-use ntex_util::services::buffer::{BufferService, BufferServiceError};
-use ntex_util::{HashMap, future::join, hash_map, services::inflight::InFlightService};
+use ntex_util::services::buffer::BufferServiceError;
+use ntex_util::{HashMap, future::join, hash_map};
 
 use crate::error::{DecodeError, DispatcherError, MqttProtocolError, PayloadError, SpecViolation};
 use crate::payload::{Payload, PayloadStatus};
+use crate::protocol::ProtocolService;
 use crate::{MqttServiceConfig, types::QoS, types::packet_type};
 
 use super::codec::{self, Decoded, DisconnectReasonCode, Packet};
@@ -47,17 +47,13 @@ where
         let publish = publish.map_err(IntoFailure::fail)?;
         let control = control.map_err(IntoFailure::fail)?;
 
-        let control = BufferService::new(
-            16,
-            // limit number of in-flight messages
-            PipelineState::new(InFlightService::new(1, control)),
-        )
-        .map_err(|err| match err {
-            BufferServiceError::Service(e) => DispatcherError::Service(E::from(e)),
-            BufferServiceError::RequestCanceled => {
-                DispatcherError::Protocol(MqttProtocolError::ReadTimeout)
-            }
-        });
+        let control = ProtocolService::new(control, |msg| matches!(msg, ProtocolMessage::Ping(_)))
+            .map_err(|err| match err {
+                BufferServiceError::Service(e) => DispatcherError::Service(E::from(e)),
+                BufferServiceError::RequestCanceled => {
+                    DispatcherError::Protocol(MqttProtocolError::ReadTimeout)
+                }
+            });
 
         Ok(Dispatcher::new(sink, publish, control, cfg))
     })
@@ -112,7 +108,7 @@ pub(crate) struct Dispatcher<St, T, C, E> {
 
 /// Per-connection protocol handling and incoming publish exchange state.
 struct Inner<C> {
-    /// Serialized application protocol-message service.
+    /// Application protocol-message service, serialized except for pings.
     control: C,
     /// Connection sink state, negotiated limits, and active payload buffer.
     sink: Rc<MqttShared>,
@@ -489,7 +485,11 @@ where
                 }
             }
             Decoded::Packet(Packet::PingRequest, _) => {
-                self.inner.control(ProtocolMessage::ping(), ctx).await
+                if self.inner.sink.is_active() {
+                    self.inner.control(ProtocolMessage::ping(), ctx).await
+                } else {
+                    Ok(None)
+                }
             }
             Decoded::Packet(Packet::Disconnect(pkt), size) => {
                 self.inner.sink.set_disconnect_recv();

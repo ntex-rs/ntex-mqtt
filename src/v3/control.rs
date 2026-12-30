@@ -9,7 +9,8 @@ use crate::{types::QoS, v3::codec};
 /// Inbound protocol messages handled separately from publications.
 ///
 /// The protocol service handles one message at a time, with up to 16 waiting
-/// messages buffered by the server dispatcher.
+/// messages buffered by the server dispatcher. Only [`Ping`](Self::Ping) does not
+/// wait, the service can be called with it while it handles another message.
 #[derive(Debug)]
 pub enum ProtocolMessage {
     /// Publish release

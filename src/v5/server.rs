@@ -152,7 +152,8 @@ where
     /// Replaces the service factory handling inbound protocol messages.
     ///
     /// Protocol messages are processed one at a time with up to 16 buffered
-    /// requests. Publishes are handled separately and can run concurrently.
+    /// requests, except for pings, which do not wait for a running message.
+    /// Publishes are handled separately and can run concurrently.
     pub fn protocol<F, Srv>(self, service: F) -> MqttServer<Im, AppSt, Err, E, Pub, Srv, M>
     where
         F: IntoServiceFactory<Srv, Session<AppSt>, ProtocolMessage>,

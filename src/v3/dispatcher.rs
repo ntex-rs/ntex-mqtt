@@ -2,12 +2,13 @@ use std::{cell::Cell, cell::RefCell, marker::PhantomData, num::NonZeroU16, rc::R
 
 use ntex_error::{Failure, IntoFailure};
 use ntex_io::CloseReason;
-use ntex_service::{BindCtx, Ctx, Service, ServiceFactory, cfg::Cfg, pipeline::PipelineState};
-use ntex_util::services::buffer::{BufferService, BufferServiceError};
-use ntex_util::{HashMap, future::join, hash_map, services::inflight::InFlightService};
+use ntex_service::{BindCtx, Ctx, Service, ServiceFactory, cfg::Cfg};
+use ntex_util::services::buffer::BufferServiceError;
+use ntex_util::{HashMap, future::join, hash_map};
 
 use crate::error::{DecodeError, DispatcherError, MqttProtocolError, PayloadError, SpecViolation};
 use crate::payload::{Payload, PayloadStatus};
+use crate::protocol::ProtocolService;
 use crate::{MqttServiceConfig, types::QoS, types::packet_type};
 
 use super::codec::{Decoded, Packet};
@@ -44,17 +45,13 @@ where
         let publish = publish.map_err(IntoFailure::fail)?;
         let control = control.map_err(IntoFailure::fail)?;
 
-        let control = BufferService::new(
-            16,
-            // limit number of in-flight messages
-            PipelineState::new(InFlightService::new(1, control)),
-        )
-        .map_err(|err| match err {
-            BufferServiceError::Service(e) => DispatcherError::Service(e.into()),
-            BufferServiceError::RequestCanceled => {
-                DispatcherError::Protocol(MqttProtocolError::ReadTimeout)
-            }
-        });
+        let control = ProtocolService::new(control, |msg| matches!(msg, ProtocolMessage::Ping(_)))
+            .map_err(|err| match err {
+                BufferServiceError::Service(e) => DispatcherError::Service(e.into()),
+                BufferServiceError::RequestCanceled => {
+                    DispatcherError::Protocol(MqttProtocolError::ReadTimeout)
+                }
+            });
 
         let cfg: Cfg<MqttServiceConfig> = st.cfg();
         Ok(Dispatcher::new(sink, publish, control, cfg))
@@ -114,7 +111,7 @@ pub(crate) struct Dispatcher<St, T, C, E> {
 
 /// Connection protocol state shared by concurrent publish and control calls.
 struct Inner<C> {
-    /// Serialized protocol-message service with bounded buffering.
+    /// Protocol-message service, serialized except for pings, with bounded buffering.
     control: C,
     /// Shared outgoing acknowledgment tracking, transport, and active payload state.
     sink: Rc<MqttShared>,
