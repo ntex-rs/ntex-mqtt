@@ -80,6 +80,9 @@
   packet out of it must be updated. Incoming publishes are processed faster, and one
   waiting in a handler uses about 30% less memory in v5 and 12% less in v3
 
+* v3, v5: Fix an overflow panic in debug builds if more than 65535 publishes are handled
+  at once on a connection without limits
+
 ## [10.0.2] - 2026-11-17
 
 * Decode input received together with a keep-alive or frame-read timer expiry before

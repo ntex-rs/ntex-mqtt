@@ -139,7 +139,7 @@ where
         let size = if self.count.0.max_size > 0 { req.size() } else { 0 };
         let size_guard = self.count.get(size);
         let limited = req.is_limited();
-        let slot_guard = if limited || req.is_ordered() {
+        let slot_guard = if self.count.0.max_cap > 0 && (limited || req.is_ordered()) {
             self.count.slot(limited).await
         } else {
             None
@@ -178,7 +178,7 @@ struct Counter(Rc<CounterInner>);
 struct CounterInner {
     /// Maximum concurrent limited requests; zero disables the slot limit.
     max_cap: u16,
-    /// Slots currently owned by active limited requests.
+    /// Slots currently owned by active limited requests, unused without a slot limit.
     cur_cap: Cell<u16>,
     /// Aggregate request-byte threshold; zero disables byte limiting.
     max_size: usize,
@@ -506,6 +506,30 @@ mod tests {
         assert_eq!(started.get(), 2);
         gate.notify(());
         assert!(lazy(|cx| srv.poll_shutdown(cx)).await.is_ready());
+    }
+
+    /// STATEMENT: Without a count limit, the number of active requests is not bounded by `u16`.
+    ///
+    /// HOW:
+    /// - Start one more request than `u16::MAX` with both limits disabled and hold them all.
+    /// - Verify every handler has started.
+    #[ntex::test]
+    async fn test_inflight_unlimited() {
+        let count = usize::from(u16::MAX) + 1;
+        let started = Rc::new(Cell::new(0));
+        let srv = Pipeline::new(
+            (),
+            InFlightServiceImpl::new(0, 0, CountService(Condition::new(), started.clone())),
+        );
+
+        let mut calls: Vec<_> = (0..count).map(|_| Box::pin(srv.call(()))).collect();
+        lazy(|cx| {
+            for call in &mut calls {
+                assert!(call.as_mut().poll(cx).is_pending());
+            }
+        })
+        .await;
+        assert_eq!(started.get(), count);
     }
 
     /// STATEMENT: Aggregate request bytes exceeding the threshold pause readiness until the call completes.
