@@ -68,6 +68,10 @@
 * v5: Client applies `set_max_send()`, previously only the server's receive maximum was
   used. If it is not set, nothing changes
 
+* v3, v5: Generated packet ids skip the ones in flight. Sends failed with
+  `PacketIdInUse` if an id was still in use after the ids wrapped at 65535, or was set
+  with `packet_id()`
+
 ## [10.0.2] - 2026-11-17
 
 * Decode input received together with a keep-alive or frame-read timer expiry before
