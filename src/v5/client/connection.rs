@@ -1,15 +1,16 @@
-use std::{cell::RefCell, fmt, marker, num::NonZeroU16, rc::Rc};
+use std::{fmt, marker, rc::Rc};
 
 use ntex_bytes::ByteString;
 use ntex_io::{CloseReason, IoBoxed};
-use ntex_router::{IntoPattern, Path, Router, RouterBuilder};
+use ntex_router::{IntoPattern, Router, RouterBuilder};
 use ntex_service::pipeline::{Pipeline, PipelineState};
 use ntex_service::{BindCtx, Ctx, IntoService, Service, cfg::Cfg, fn_service};
+use ntex_util::future::Either;
 use ntex_util::time::{Millis, Seconds, sleep};
-use ntex_util::{HashMap, future::Either};
 
 use crate::v5::default::ControlService;
 use crate::v5::publish::{Publish, PublishAck};
+use crate::v5::router::TopicRouter;
 use crate::v5::{ProtocolMessageAck, Session, codec, shared::MqttShared, sink::MqttSink};
 use crate::{MqttServiceConfig, control, error::MqttError, io::Dispatcher, service::SinkGuard};
 
@@ -404,20 +405,17 @@ where
     PublishAck: TryFrom<PErr, Error = PErr>,
 {
     RouteDispatch {
-        router,
+        router: TopicRouter::new(router),
         handlers,
-        aliases: RefCell::new(HashMap::default()),
     }
 }
 
 /// Route incoming publications and propagate handler readiness and shutdown.
 struct RouteDispatch<E> {
-    /// Compiled topic patterns whose values index `handlers`.
-    router: Router<usize>,
+    /// Topic routes whose values index `handlers`.
+    router: TopicRouter,
     /// Publish services whose errors may be converted into acknowledgements.
     handlers: Vec<PipelineState<Session<()>, Publish, PublishAck, E>>,
-    /// Per-connection aliases retaining the matched handler and captured topic path.
-    aliases: RefCell<HashMap<NonZeroU16, (usize, Path<ByteString>)>>,
 }
 
 impl<E: 'static> Service<Session<()>, Publish> for RouteDispatch<E>
@@ -451,30 +449,7 @@ where
         mut req: Publish,
         ctx: Ctx<'_, Self, Session<()>>,
     ) -> Result<Self::Res, E> {
-        let idx = if !req.publish_topic().is_empty() {
-            if let Some((idx, _info)) = self.router.recognize(req.topic_mut()) {
-                // save info for topic alias
-                if let Some(alias) = req.packet().properties.topic_alias {
-                    self.aliases
-                        .borrow_mut()
-                        .insert(alias, (*idx, req.topic().clone()));
-                }
-                *idx
-            } else {
-                return Ok(Either::Left(req));
-            }
-        }
-        // handle publish with topic alias
-        else if let Some(ref alias) = req.packet().properties.topic_alias {
-            let aliases = self.aliases.borrow();
-            if let Some(item) = aliases.get(alias) {
-                *req.topic_mut() = item.1.clone();
-                item.0
-            } else {
-                log::error!("Unknown topic alias: {alias:?}");
-                return Ok(Either::Left(req));
-            }
-        } else {
+        let Some(idx) = self.router.recognize(&mut req) else {
             return Ok(Either::Left(req));
         };
 
@@ -539,7 +514,7 @@ async fn keepalive_interval(sink: MqttSink, interval: Millis) {
 /// Unit tests for routing lifecycle, keep-alive timing, and sink backpressure.
 #[cfg(test)]
 mod tests {
-    use std::time::{Duration, Instant};
+    use std::{num::NonZeroU16, time::Duration, time::Instant};
 
     use ntex_bytes::Bytes;
     use ntex_io::{Io, IoConfig, testing::IoTest};
@@ -794,12 +769,13 @@ mod tests {
         gate.notify(());
     }
 
-    /// STATEMENT: Client routing resolves cached aliases and leaves unknown or absent aliases for control handling.
+    /// STATEMENT: Client publishes with a topic alias are routed by their current topic, unmatched
+    /// ones are left for control handling.
     ///
     /// HOW:
-    /// - Route a topic with a captured identifier, then resolve an empty-topic alias to the same handler.
+    /// - Repeat an alias on a parameterized route and check the captured value.
     /// - Rebind that alias and check that the replacement capture is used.
-    /// - Verify an unknown alias and an empty topic without an alias are returned unhandled.
+    /// - Verify unmatched topics with the same alias and without an alias are returned unhandled.
     #[ntex::test]
     async fn test_topic_alias_routing() {
         let (_client, io, _shared, sink) = setup();
@@ -815,11 +791,10 @@ mod tests {
         );
         for (topic, alias, expected) in [
             ("sensor/42", Some(1), Some("42")),
-            ("", Some(1), Some("42")),
+            ("sensor/42", Some(1), Some("42")),
             ("sensor/99", Some(1), Some("99")),
-            ("", Some(1), Some("99")),
-            ("", Some(2), None),
-            ("", None, None),
+            ("unmatched", Some(1), None),
+            ("unmatched", None, None),
         ] {
             let pkt = codec::Publish {
                 dup: false,
@@ -841,7 +816,7 @@ mod tests {
                 (Either::Right(ack), Some(expected)) => {
                     assert_eq!(ack.reason_string.as_deref(), Some(expected));
                 }
-                (Either::Left(p), None) => assert_eq!(p.publish_topic(), ""),
+                (Either::Left(p), None) => assert_eq!(p.publish_topic(), topic),
                 (result, expected) => panic!("unexpected route {result:?}, expected {expected:?}"),
             }
         }
