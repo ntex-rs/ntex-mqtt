@@ -360,7 +360,7 @@ where
                     log::trace!("Sending success handshake ack: {pkt:#?}");
 
                     ack.shared
-                        .set_cap(ack.max_send.unwrap_or(cfg.max_send) as usize);
+                        .set_cap(ack.max_send.unwrap_or_else(|| cfg.max_send()) as usize);
                     if let Some(max_packet_size) = ack.max_packet_size {
                         ack.shared.codec.set_max_size(max_packet_size.get());
                     }

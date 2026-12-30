@@ -387,7 +387,7 @@ where
                     );
 
                     // outbound receive max
-                    let max_send_cfg = ack.max_send.unwrap_or(cfg.max_send);
+                    let max_send_cfg = ack.max_send.unwrap_or_else(|| cfg.max_send());
                     let max_send =
                         peer_receive_max.map_or(max_send_cfg, |val| cmp::min(max_send_cfg, val));
                     shared.set_cap(max_send as usize);

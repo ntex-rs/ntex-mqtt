@@ -404,6 +404,86 @@ async fn test_max_outbound2() -> std::io::Result<()> {
     Ok(())
 }
 
+/// STATEMENT: A server with `set_max_send(0)` limits outgoing publishes only by the receive maximum
+/// of the client.
+///
+/// HOW:
+/// - Connect clients without a receive maximum and with `5` to a server with a zero send limit.
+/// - Assert server sink credit of `65535` and `5`, and that a QoS 1 publish of the server is
+///   acknowledged.
+#[ntex::test]
+async fn test_server_max_send_zero() {
+    let log = Arc::new(Mutex::new(Vec::new()));
+    let log2 = log.clone();
+
+    let srv = server::TestServerBuilder::new(async move |_| {
+        let log = log2.clone();
+        MqttServer::new(async move |con: &Session<St>| {
+            let sink = con.sink().clone();
+            let log = log.clone();
+            rt::spawn(async move {
+                let credit = sink.credit();
+                let res = sink.publish("a").send_at_least_once(Bytes::new()).await;
+                log.lock().unwrap().push((credit, res.is_ok()));
+            });
+            Ok::<_, Infallible>(fn_service(async |p: Publish| Ok::<_, TestError>(p.ack())))
+        })
+        .build(connect)
+    })
+    .config(SharedCfg::new("MQTT").add(MqttServiceConfig::new().set_max_send(0)))
+    .start();
+
+    for (receive_max, credit) in [(0, 65535), (5, 5)] {
+        let client = try_connect_client(
+            client::Connect::new(srv.addr())
+                .client_id("user")
+                .max_receive(receive_max),
+        )
+        .await
+        .unwrap();
+        let router = client.resource("a", async |p: Publish| Ok::<_, TestError>(p.ack()));
+        rt::spawn(router.start_default());
+
+        wait_until(|| !log.lock().unwrap().is_empty()).await;
+        assert_eq!(log.lock().unwrap().pop(), Some((credit, true)));
+    }
+}
+
+/// STATEMENT: The client limits outgoing publishes by the smaller of `set_max_send()` and the
+/// receive maximum of the server. Only the server limit applies if the value is not set or zero.
+///
+/// HOW:
+/// - Connect to a server with receive maximum `100` using different send limits.
+/// - Assert client sink credit and verify that a QoS 1 publish succeeds.
+#[ntex::test]
+async fn test_client_max_send() {
+    let srv = server::TestServerBuilder::new(async |_| {
+        MqttServer::new(async |p: Publish| Ok::<_, TestError>(p.ack())).build(connect)
+    })
+    .config(SharedCfg::new("MQTT").add(MqttServiceConfig::new().set_max_receive(100)))
+    .start();
+
+    for (max_send, credit) in [(None, 100), (Some(0), 100), (Some(2), 2), (Some(200), 100)] {
+        let mut cfg = MqttServiceConfig::new();
+        if let Some(val) = max_send {
+            cfg = cfg.set_max_send(val);
+        }
+        let client = Pipeline::new(
+            SharedCfg::new("CLIENT").add(cfg).build(),
+            client::MqttConnector::new(),
+        )
+        .call(client::Connect::new(srv.addr()).client_id("user"))
+        .await
+        .unwrap();
+        let sink = client.sink();
+        rt::spawn(client.start_default());
+
+        assert_eq!(sink.credit(), credit, "max send {max_send:?}");
+        let res = sink.publish("a").send_at_least_once(Bytes::new()).await;
+        assert!(res.is_ok(), "{res:?}");
+    }
+}
+
 /// STATEMENT: The client accepts topic aliases up to the maximum it advertised in `CONNECT` and
 /// rejects larger ones.
 ///

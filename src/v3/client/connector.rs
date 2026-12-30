@@ -155,7 +155,7 @@ where
                     pkt.return_code
                 );
                 if pkt.return_code == codec::ConnectAckReason::ConnectionAccepted {
-                    shared.set_cap(cfg.max_send as usize);
+                    shared.set_cap(cfg.max_send() as usize);
                     Ok(Client::new(
                         io,
                         shared,

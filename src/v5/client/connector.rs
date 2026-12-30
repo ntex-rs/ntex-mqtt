@@ -168,7 +168,10 @@ where
                     // server keep-alive
                     let keep_alive = pkt.server_keepalive_sec.unwrap_or(keep_alive);
 
-                    shared.set_cap(pkt.receive_max.get() as usize);
+                    // outbound receive max
+                    let receive_max = pkt.receive_max.get();
+                    let max_send = cfg.max_send.map_or(receive_max, |val| val.min(receive_max));
+                    shared.set_cap(max_send as usize);
 
                     Ok(Client::new(
                         io,

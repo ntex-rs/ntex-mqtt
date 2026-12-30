@@ -88,8 +88,8 @@ pub struct MqttServiceConfig {
     pub(crate) max_queue: usize,
     /// Maximum incoming topic alias advertised by a v5 server.
     pub(crate) max_topic_alias: u16,
-    /// Configured outgoing in-flight publish count before handshake overrides.
-    pub(crate) max_send: u16,
+    /// Outgoing in-flight publish count before handshake overrides, `None` if not configured.
+    pub(crate) max_send: Option<u16>,
     /// Reserved outgoing byte limit and low-water mark; currently unused.
     pub(crate) max_send_size: (u32, u32),
     /// Minimum bytes accumulated before emitting an incoming payload chunk.
@@ -134,7 +134,7 @@ impl MqttServiceConfig {
         Self {
             max_qos: QoS::AtLeastOnce,
             max_size: 256 * 1024,
-            max_send: 16,
+            max_send: None,
             max_send_size: (65535, 512),
             max_receive: 16,
             max_receive_size: 65535,
@@ -292,12 +292,21 @@ impl MqttServiceConfig {
     ///
     /// For MQTT v5, this is an upper bound for in-flight outgoing messages, the
     /// effective value is the minimum of this value (or `ConnectAck::max_send()`)
-    /// and the client's receive maximum.
+    /// and the peer's receive maximum.
     ///
-    /// By default outgoing is set to 16 messages
+    /// `0` disables the limit. For MQTT v5, the peer's receive maximum still applies.
+    ///
+    /// By default outgoing is set to 16 messages. A v5 client uses the server's
+    /// receive maximum instead.
     pub fn set_max_send(mut self, val: u16) -> Self {
-        self.max_send = val;
+        // packet identifiers allow at most `u16::MAX` in-flight publishes
+        self.max_send = Some(if val == 0 { u16::MAX } else { val });
         self
+    }
+
+    /// Returns the outgoing in-flight publish count, or the default of 16.
+    pub(crate) fn max_send(&self) -> u16 {
+        self.max_send.unwrap_or(16)
     }
 
     #[must_use]
@@ -419,7 +428,7 @@ mod tests {
         assert_eq!(cfg.max_receive_size, 3);
         assert_eq!(cfg.max_queue, 4);
         assert_eq!(cfg.max_topic_alias, 5);
-        assert_eq!(cfg.max_send, 6);
+        assert_eq!(cfg.max_send, Some(6));
         assert_eq!(cfg.max_send_size, (70, 7));
         assert_eq!(cfg.min_chunk_size, 8);
         assert_eq!(cfg.max_payload_buffer_size, 9);
