@@ -109,7 +109,7 @@ mod tests {
         };
 
         assert!(
-            &pkt == res,
+            *pkt == *res,
             "decoded packet does not match expectations.\nexpected: {res:?}\nactual: {decoded:?}\nencoding output for expected: {:X?}",
             tmp.freeze().as_ref()
         );

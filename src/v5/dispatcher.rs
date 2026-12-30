@@ -952,12 +952,12 @@ mod tests {
         ] {
             let res = disp
                 .call(Decoded::Publish(
-                    codec::Publish {
+                    Box::new(codec::Publish {
                         retain: true,
                         qos,
                         packet_id,
                         ..Default::default()
-                    },
+                    }),
                     Bytes::new(),
                     999,
                     None,
@@ -975,7 +975,7 @@ mod tests {
 
         let err = violation(
             &disp
-                .call(Decoded::Publish(pkt, Bytes::new(), 999, None))
+                .call(Decoded::Publish(Box::new(pkt), Bytes::new(), 999, None))
                 .await,
         );
         assert_eq!(
@@ -994,7 +994,7 @@ mod tests {
         };
         pkt.properties.topic_alias = NonZeroU16::new(1);
         let res = disp
-            .call(Decoded::Publish(pkt, Bytes::new(), 999, None))
+            .call(Decoded::Publish(Box::new(pkt), Bytes::new(), 999, None))
             .await;
         assert!(res.is_ok());
 
@@ -1008,7 +1008,7 @@ mod tests {
 
         let err = violation(
             &disp
-                .call(Decoded::Publish(pkt, Bytes::new(), 999, None))
+                .call(Decoded::Publish(Box::new(pkt), Bytes::new(), 999, None))
                 .await,
         );
         assert_eq!(
@@ -1174,7 +1174,7 @@ mod tests {
                     .subscription_ids
                     .push(NonZeroU32::new(1).unwrap());
             }
-            Decoded::Publish(pkt, Bytes::new(), 999, None)
+            Decoded::Publish(Box::new(pkt), Bytes::new(), 999, None)
         };
         let subscribe = |filter: &'static str, no_local: bool| {
             Decoded::Packet(
@@ -1240,10 +1240,10 @@ mod tests {
 
         let publish = |size| {
             Decoded::Publish(
-                codec::Publish {
+                Box::new(codec::Publish {
                     payload_size: size,
                     ..Default::default()
-                },
+                }),
                 Bytes::from_static(b"ab"),
                 10,
                 None,
@@ -1268,7 +1268,7 @@ mod tests {
     fn test_inflight_kind() {
         use crate::inflight::SizedRequest;
 
-        let publish = Decoded::Publish(codec::Publish::default(), Bytes::new(), 10, None);
+        let publish = Decoded::Publish(Box::default(), Bytes::new(), 10, None);
         assert!(publish.is_limited() && !publish.is_ordered());
         let chunk = Decoded::PayloadChunk(Bytes::from_static(b"c"), true);
         assert!(!chunk.is_limited() && chunk.is_ordered());
@@ -1322,12 +1322,12 @@ mod tests {
     /// Builds a decoded publish with a chosen topic, `QoS`, and optional nonzero identifier.
     fn qos_publish(id: u16, qos: QoS, topic: &'static str) -> Decoded {
         Decoded::Publish(
-            codec::Publish {
+            Box::new(codec::Publish {
                 qos,
                 packet_id: NonZeroU16::new(id),
                 topic: ByteString::from_static(topic),
                 ..Default::default()
-            },
+            }),
             Bytes::new(),
             999,
             None,
@@ -1504,14 +1504,14 @@ mod tests {
     /// Builds a duplicate-marked publish with a complete or partially buffered payload.
     fn redelivery(id: u16, qos: QoS, chunked: bool) -> Decoded {
         Decoded::Publish(
-            codec::Publish {
+            Box::new(codec::Publish {
                 dup: true,
                 qos,
                 packet_id: NonZeroU16::new(id),
                 topic: ByteString::from_static("test"),
                 payload_size: if chunked { 6 } else { 3 },
                 ..Default::default()
-            },
+            }),
             Bytes::from_static(b"abc"),
             999,
             None,
@@ -1824,11 +1824,11 @@ mod tests {
         // streamed payload below the high watermark
         let res = disp
             .call(Decoded::Publish(
-                codec::Publish {
+                Box::new(codec::Publish {
                     topic: ByteString::from_static("t"),
                     payload_size: 16,
                     ..Default::default()
-                },
+                }),
                 Bytes::from_static(b"ab"),
                 999,
                 None,

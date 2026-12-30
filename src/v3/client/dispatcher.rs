@@ -590,14 +590,14 @@ mod tests {
     /// Build a complete empty publication, with no identifier when `id` is zero.
     fn publish(id: u16, qos: QoS, topic: &'static str) -> Decoded {
         Decoded::Publish(
-            codec::Publish {
+            Box::new(codec::Publish {
                 dup: false,
                 retain: false,
                 qos,
                 topic: ByteString::from_static(topic),
                 packet_id: NonZeroU16::new(id),
                 payload_size: 0,
-            },
+            }),
             Bytes::new(),
             999,
             None,
@@ -607,14 +607,14 @@ mod tests {
     /// Build a duplicate publication with either complete or partially buffered payload.
     fn redelivery(id: u16, qos: QoS, chunked: bool) -> Decoded {
         Decoded::Publish(
-            codec::Publish {
+            Box::new(codec::Publish {
                 dup: true,
                 retain: false,
                 qos,
                 topic: ByteString::from_static("publish"),
                 packet_id: NonZeroU16::new(id),
                 payload_size: if chunked { 6 } else { 3 },
-            },
+            }),
             Bytes::from_static(b"abc"),
             999,
             None,
@@ -956,14 +956,14 @@ mod tests {
         // streamed payload below the high watermark
         let res = disp
             .call(Decoded::Publish(
-                codec::Publish {
+                Box::new(codec::Publish {
                     dup: false,
                     retain: false,
                     qos: QoS::AtMostOnce,
                     topic: ByteString::from_static("t"),
                     packet_id: None,
                     payload_size: 16,
-                },
+                }),
                 Bytes::from_static(b"ab"),
                 999,
                 None,

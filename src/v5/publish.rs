@@ -9,7 +9,7 @@ use crate::{Ticket, error::PayloadError, payload::Payload, v5::codec};
 /// Incoming publish metadata, routing path, and payload receiver.
 pub struct Publish {
     /// Decoded publish metadata, including the declared payload length.
-    pkt: codec::Publish,
+    pkt: Box<codec::Publish>,
     /// PUBLISH Remaining Length in bytes, including the complete payload.
     pkt_size: u32,
     /// Independent topic path used for routing and captured parameters.
@@ -23,7 +23,8 @@ pub struct Publish {
 impl Publish {
     /// Wraps decoded publish metadata and its payload, using Remaining Length for `pkt_size`.
     #[doc(hidden)]
-    pub fn new(pkt: codec::Publish, payload: Payload, pkt_size: u32) -> Self {
+    pub fn new(pkt: impl Into<Box<codec::Publish>>, payload: Payload, pkt_size: u32) -> Self {
+        let pkt = pkt.into();
         Self {
             topic: Path::new(pkt.topic.clone()),
             pkt,
@@ -158,7 +159,7 @@ impl Publish {
     }
 
     /// Separates decoded metadata from its payload receiver, discarding routing state.
-    pub(crate) fn into_inner(self) -> (codec::Publish, Payload) {
+    pub(crate) fn into_inner(self) -> (Box<codec::Publish>, Payload) {
         (self.pkt, self.payload)
     }
 }

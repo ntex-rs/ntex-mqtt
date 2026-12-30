@@ -170,8 +170,11 @@ impl Decoder for Codec {
                             return Ok(None);
                         }
                         let mut buf = src.split_to(hdr_len as usize);
-                        let publish =
-                            decode::decode_publish_packet(&mut buf, fixed.first_byte, payload_len)?;
+                        let publish = Box::new(decode::decode_publish_packet(
+                            &mut buf,
+                            fixed.first_byte,
+                            payload_len,
+                        )?);
                         let ticket = self.tickets.issue(publish.qos);
 
                         let len = src.len() as u32;
@@ -377,7 +380,7 @@ mod tests {
         else {
             panic!()
         };
-        assert_eq!(pkt, pkt2);
+        assert_eq!(pkt, *pkt2);
     }
 
     /// STATEMENT: A streamed payload remains pending until its final chunk is decoded.
@@ -1103,7 +1106,7 @@ mod tests {
         assert_eq!(
             codec.decode(&mut buf),
             Ok(Some(Decoded::Publish(
-                packet,
+                Box::new(packet),
                 Bytes::from_static(b"ok"),
                 5,
                 None
