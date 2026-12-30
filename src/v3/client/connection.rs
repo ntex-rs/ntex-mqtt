@@ -10,7 +10,7 @@ use ntex_util::time::{Millis, Seconds, sleep};
 
 use crate::v3::default::ControlService;
 use crate::v3::{ProtocolMessageAck, Publish, Session, codec, shared::MqttShared, sink::MqttSink};
-use crate::{control, error::MqttError, io::Dispatcher};
+use crate::{control, error::MqttError, io::Dispatcher, service::SinkGuard};
 
 use super::{control::ProtocolMessage, dispatcher::create_dispatcher};
 
@@ -31,6 +31,8 @@ pub struct Client {
     max_receive: u16,
     /// Streamed payload buffer high watermark in bytes.
     max_buffer_size: usize,
+    /// Fails waiting sends when the client stops, dropped after `io`.
+    guard: SinkGuard<Rc<MqttShared>>,
 }
 
 impl fmt::Debug for Client {
@@ -55,11 +57,12 @@ impl Client {
     ) -> Self {
         Client {
             io,
-            shared,
             keepalive,
             session_present,
             max_receive,
             max_buffer_size,
+            guard: SinkGuard::new(shared.clone()),
+            shared,
         }
     }
 }
@@ -106,6 +109,7 @@ impl Client {
             keepalive: self.keepalive,
             max_receive: self.max_receive,
             max_buffer_size: self.max_buffer_size,
+            _guard: self.guard,
             _t: PhantomData,
         }
     }
@@ -223,7 +227,9 @@ impl Client {
 
     /// Consume the client and return its negotiated transport and a codec clone.
     ///
-    /// No client dispatch loop or keep-alive task is started.
+    /// No client dispatch loop or keep-alive task is started. Sends waiting on the client's
+    /// sinks fail. Do not start new `QoS` 1 and `QoS` 2 sends on these sinks, nothing handles
+    /// their acknowledgements.
     pub fn into_inner(self) -> (IoBoxed, codec::Codec) {
         (self.io, self.shared.codec.clone())
     }
@@ -245,6 +251,8 @@ pub struct ClientRouter<Err, PErr> {
     max_receive: u16,
     /// Streamed payload buffer high watermark in bytes.
     max_buffer_size: usize,
+    /// Fails waiting sends when the client stops, dropped after `io`.
+    _guard: SinkGuard<Rc<MqttShared>>,
     /// Error type produced by routed and protocol-message processing.
     _t: PhantomData<Err>,
 }
@@ -865,6 +873,81 @@ mod tests {
             .await;
             assert!(res.is_ok(), "client is not stopped, expected {expected:?}");
             assert_eq!(read_rx.recv().await, Some(Err(expected)));
+        }
+    }
+
+    /// STATEMENT: Waiting sends fail if the client stops without shutting down its dispatcher.
+    ///
+    /// HOW:
+    /// - Start a non-blocking and an awaited `QoS 1` publish that use all send credit, and a
+    ///   readiness wait.
+    /// - Drop the client or its router before it is started or while it runs, or call `into_inner()`.
+    /// - Assert that the publish callback gets the disconnect and that both waits fail.
+    #[ntex::test]
+    async fn test_stopped_client_fails_sends() {
+        use ntex_util::time::timeout;
+        use std::cell::Cell;
+
+        let route = |conn: Client| -> ClientRouter<(), ()> {
+            conn.resource("t", async |_: Publish| Ok::<_, ()>(()))
+        };
+        for stage in [
+            "dropped",
+            "running",
+            "router dropped",
+            "router running",
+            "into_inner",
+        ] {
+            let (_client, io, shared, sink) = setup();
+            shared.set_cap(2);
+            let conn = Client::new(io.into(), shared, false, Seconds::ZERO, 16, 32 * 1024);
+
+            let failed = Rc::new(Cell::new(0));
+            let count = failed.clone();
+            sink.publish_ack_cb(move |_, disconnected| {
+                count.set(count.get() + usize::from(disconnected));
+            });
+            sink.publish("t")
+                .send_at_least_once_no_block(Bytes::new())
+                .unwrap();
+            let (sender, count) = (sink.clone(), failed.clone());
+            ntex_util::spawn(async move {
+                let res = sender.publish("t").send_at_least_once(Bytes::new()).await;
+                count.set(count.get() + usize::from(res.is_err()));
+            });
+            let count = failed.clone();
+            ntex_util::spawn(async move {
+                let ready = sink.ready().await;
+                count.set(count.get() + usize::from(!ready));
+            });
+            sleep(Millis(25)).await;
+            assert_eq!(failed.get(), 0);
+
+            // the io stays open after `into_inner()`
+            let mut inner = None;
+            match stage {
+                "dropped" => drop(conn),
+                "running" => assert!(timeout(Millis(25), conn.start_default()).await.is_err()),
+                "router dropped" => drop(route(conn)),
+                "router running" => {
+                    assert!(
+                        timeout(Millis(25), route(conn).start_default())
+                            .await
+                            .is_err()
+                    );
+                }
+                "into_inner" => inner = Some(conn.into_inner()),
+                _ => unreachable!(),
+            }
+
+            let res = timeout(Millis(1000), async {
+                while failed.get() != 3 {
+                    sleep(Millis(5)).await;
+                }
+            })
+            .await;
+            assert!(res.is_ok(), "{stage}: {} of 3 sends failed", failed.get());
+            assert!(inner.is_none_or(|(io, _)| io.is_active()));
         }
     }
 }
