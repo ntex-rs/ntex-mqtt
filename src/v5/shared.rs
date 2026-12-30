@@ -187,7 +187,8 @@ impl MqttShared {
         self.topic_alias_max.get()
     }
 
-    /// Returns the maximum quality of service allowed on incoming publishes.
+    /// Returns the maximum `QoS` supported by the server, for incoming publishes on the
+    /// server side and outgoing publishes on the client side.
     pub(super) fn max_qos(&self) -> QoS {
         let flags = self.flags.get();
         if flags.contains(Flags::QOS_ATLEAST) {
@@ -214,7 +215,7 @@ impl MqttShared {
         self.peer_topic_alias_max.set(val);
     }
 
-    /// Sets mutually exclusive flags for the maximum incoming publish quality of service.
+    /// Sets mutually exclusive flags for the maximum `QoS` supported by the server.
     pub(super) fn set_max_qos(&self, val: QoS) {
         let mut flags = self.flags.get();
         match val {
@@ -244,11 +245,12 @@ impl MqttShared {
         self.flags.get().contains(Flags::CLIENT)
     }
 
-    /// Marks this connection as the client side.
+    /// Marks this connection as the client side, without a limit on the publish `QoS`.
     pub(super) fn set_client(&self) {
         let mut flags = self.flags.get();
         flags.insert(Flags::CLIENT);
         self.flags.set(flags);
+        self.set_max_qos(QoS::ExactlyOnce);
     }
 
     /// Records that the received CONNECT specified zero session expiry.
@@ -605,6 +607,7 @@ impl MqttShared {
     ///
     /// Rejects a publish while another stream is open. A failed publish does not open a stream.
     /// A topic alias above the peer's maximum is removed, or rejected if the topic is empty.
+    /// A client publish is rejected if the server does not support its `QoS` or retain flag.
     pub(super) fn encode_publish(
         &self,
         mut pkt: Publish,
@@ -623,6 +626,16 @@ impl MqttShared {
                 self.tag()
             );
             pkt.properties.topic_alias = None;
+        }
+
+        // [MQTT-3.2.2-11], [MQTT-3.2.2-14]
+        if self.is_client() {
+            if pkt.qos > self.max_qos() {
+                return Err(error::EncodeError::QosNotSupported);
+            }
+            if pkt.retain && !self.codec.retain_available() {
+                return Err(error::EncodeError::RetainNotSupported);
+            }
         }
 
         let (payload, stream) = match payload {

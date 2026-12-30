@@ -719,6 +719,126 @@ async fn test_client_sink_topic_alias_max() {
     );
 }
 
+/// STATEMENT: The client sink does not send a publish above the maximum QoS from `CONNACK`, or a
+/// retained publish if the server does not support them. Only that publish fails.
+///
+/// HOW:
+/// - Connect to servers without retain support, with maximum QoS `0` and `1`, that record received
+///   publishes.
+/// - Use every send method above the maximum QoS, then every other one with the retain flag, and
+///   expect `QosNotSupported` or `RetainNotSupported`.
+/// - Check that send credit is unchanged and the server gets only the next valid publish.
+#[ntex::test]
+async fn test_client_sink_connack_limits() {
+    for max_qos in [QoS::AtMostOnce, QoS::AtLeastOnce] {
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let log2 = log.clone();
+
+        let srv = server::test_server(async move |_| {
+            let log = log2.clone();
+            MqttServer::new(async move |p: Publish| {
+                log.lock().unwrap().push(p.publish_topic().to_owned());
+                Ok::<_, TestError>(p.ack())
+            })
+            .build(async move |msg: Connect| {
+                Ok::<_, TestError>(msg.ack(St).with(|ack| {
+                    ack.max_qos = max_qos;
+                    ack.retain_available = false;
+                }))
+            })
+        });
+
+        let client = connect_client(srv.addr()).await;
+        let sink = client.sink();
+        rt::spawn(client.start_default());
+
+        let payload = Bytes::from_static(b"data");
+        let credit = sink.credit();
+        let qos_err = error::SendPacketError::Encode(error::EncodeError::QosNotSupported);
+        let retain_err = error::SendPacketError::Encode(error::EncodeError::RetainNotSupported);
+
+        let publish = || sink.publish("a").retain(true);
+        let res = publish().send_at_most_once(payload.clone()).await;
+        assert_eq!(res, Err(retain_err));
+        let res = publish().stream_at_most_once(4).await;
+        assert_eq!(res.err(), Some(retain_err));
+
+        let (retain, err) = if max_qos == QoS::AtMostOnce {
+            (false, qos_err)
+        } else {
+            (true, retain_err)
+        };
+        let publish = || sink.publish("a").retain(retain);
+        let res = publish().send_at_least_once(payload.clone()).await;
+        assert_eq!(res.unwrap_err(), err);
+        let res = publish().send_at_least_once_no_block(payload.clone());
+        assert_eq!(res, Err(err));
+        let (fut, stream) = publish().stream_at_least_once(4);
+        let (res, sent) = join(fut, stream.send(payload.clone())).await;
+        assert_eq!(res.unwrap_err(), err);
+        assert_eq!(sent, Err(error::SendPacketError::StreamingCancelled));
+
+        let res = sink.publish("a").send_exactly_once(payload.clone()).await;
+        assert_eq!(res.err(), Some(qos_err));
+
+        assert_eq!(sink.credit(), credit);
+        if max_qos == QoS::AtMostOnce {
+            sink.publish("b").send_at_most_once(payload).await.unwrap();
+        } else {
+            sink.publish("b").send_at_least_once(payload).await.unwrap();
+        }
+        wait_until(|| !log.lock().unwrap().is_empty()).await;
+        assert_eq!(*log.lock().unwrap(), ["b"]);
+        assert!(sink.is_open());
+    }
+}
+
+/// STATEMENT: The maximum QoS and retain support sent in `CONNACK` limit only the client, the
+/// server can still send any publish.
+///
+/// HOW:
+/// - Connect a client that records publishes to a server with maximum QoS `0` and no retain support.
+/// - Send a retained QoS 1 publish from the server, and expect it to be delivered and acknowledged.
+#[ntex::test]
+async fn test_server_sink_ignores_connack_limits() {
+    let result = Arc::new(Mutex::new(None));
+    let result2 = result.clone();
+
+    let srv = server::test_server(async move |_| {
+        let result = result2.clone();
+        MqttServer::new(async |p: Publish| Ok::<_, TestError>(p.ack())).build(
+            async move |msg: Connect| {
+                let sink = msg.sink();
+                let result = result.clone();
+                rt::spawn(async move {
+                    sink.ready().await;
+                    let publish = sink.publish("a").retain(true);
+                    let res = publish.send_at_least_once(Bytes::new()).await;
+                    *result.lock().unwrap() = Some(res.map(|ack| ack.reason_code));
+                });
+                Ok::<_, TestError>(msg.ack(St).with(|ack| {
+                    ack.max_qos = QoS::AtMostOnce;
+                    ack.retain_available = false;
+                }))
+            },
+        )
+    });
+
+    let log = Rc::new(RefCell::new(Vec::new()));
+    let log2 = log.clone();
+    let client = connect_client(srv.addr()).await;
+    let router = client.resource("a", async move |p: Publish| {
+        log2.borrow_mut().push((p.qos(), p.retain()));
+        Ok::<_, TestError>(p.ack())
+    });
+    rt::spawn(router.start_default());
+
+    wait_until(|| result.lock().unwrap().is_some()).await;
+    let res = result.lock().unwrap().take();
+    assert_eq!(res, Some(Ok(codec::PublishAckReason::Success)));
+    assert_eq!(*log.borrow(), [(QoS::AtLeastOnce, true)]);
+}
+
 /// STATEMENT: The server sink does not exceed the topic alias maximum from `CONNECT`, so a
 /// received publish with an alias can be forwarded to any client.
 ///

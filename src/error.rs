@@ -493,6 +493,12 @@ pub enum EncodeError {
     /// Topic is empty and its alias is bigger than the Topic Alias Maximum advertised by the peer
     #[error("Topic alias is bigger than peer's Topic Alias Maximum")]
     OverMaxTopicAlias,
+    /// Publish `QoS` is higher than the Maximum `QoS` advertised by the server
+    #[error("QoS is higher than server's Maximum QoS")]
+    QosNotSupported,
+    /// Retained publish is sent, but the server does not support retained messages
+    #[error("Retained messages are not supported by the server")]
+    RetainNotSupported,
     /// More payload chunks are sent than declared by the publish packet
     #[error("Streaming payload is bigger than Publish packet definition")]
     OverPublishSize,

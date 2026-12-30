@@ -163,6 +163,8 @@ where
                         shared.codec.set_max_outbound_size(size);
                     }
                     shared.set_peer_topic_alias_max(pkt.topic_alias_max);
+                    shared.set_max_qos(pkt.max_qos);
+                    shared.codec.set_retain_available(pkt.retain_available);
                     // server keep-alive
                     let keep_alive = pkt.server_keepalive_sec.unwrap_or(keep_alive);
 
