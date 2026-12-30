@@ -2621,6 +2621,57 @@ async fn test_server_router() -> std::io::Result<()> {
     Ok(())
 }
 
+/// STATEMENT: `set_max_send(0)` disables the limit of outgoing publishes for the server and the client.
+///
+/// HOW:
+/// - Connect a client to a server, both with a zero send limit.
+/// - Assert credit of `65535` for both sinks, and that a QoS 1 publish of each side is acknowledged.
+#[ntex::test]
+async fn test_max_send_zero() {
+    let result = Arc::new(Mutex::new(None));
+    let result2 = result.clone();
+    let cfg = || SharedCfg::new("MQTT").add(MqttServiceConfig::new().set_max_send(0));
+
+    let srv = server::TestServerBuilder::new(async move |_| {
+        let result = result2.clone();
+        MqttServer::new(async move |con: &Session<St>| {
+            let sink = con.sink().clone();
+            let result = result.clone();
+            ntex::rt::spawn(async move {
+                let credit = sink.credit();
+                let res = sink.publish("a").send_at_least_once(Bytes::new()).await;
+                *result.lock().unwrap() = Some((credit, res));
+            });
+            Ok::<_, Infallible>(fn_service(async |_: Publish| Ok::<_, TestError>(())))
+        })
+        .build(connect)
+    })
+    .config(cfg())
+    .start();
+
+    let client = Pipeline::new(cfg().build(), client::MqttConnector::new())
+        .call(client::Connect::new(srv.addr()).client_id("user"))
+        .await
+        .unwrap();
+    let sink = client.sink();
+    let router = client.resource("a", async |_: Publish| Ok::<_, TestError>(()));
+    ntex::rt::spawn(router.start_default());
+
+    assert_eq!(sink.credit(), 65535);
+    sink.publish("b")
+        .send_at_least_once(Bytes::new())
+        .await
+        .unwrap();
+
+    for _ in 0..200 {
+        if result.lock().unwrap().is_some() {
+            break;
+        }
+        sleep(Millis(10)).await;
+    }
+    assert_eq!(result.lock().unwrap().take(), Some((65535, Ok(()))));
+}
+
 /// STATEMENT: Connect builder values reach the server and acknowledgement options configure the connection.
 ///
 /// HOW:

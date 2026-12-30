@@ -62,6 +62,12 @@
   is `false`, fail with the new `EncodeError::QosNotSupported` or `RetainNotSupported`,
   previously the server closed the connection [MQTT-3.2.2-11, MQTT-3.2.2-14]
 
+* v3, v5: Fix `set_max_send(0)`, `QoS 1` and `QoS 2` publishes waited forever. `0` now
+  disables the limit, for v5 the peer's receive maximum still applies
+
+* v5: Client applies `set_max_send()`, previously only the server's receive maximum was
+  used. If it is not set, nothing changes
+
 ## [10.0.2] - 2026-11-17
 
 * Decode input received together with a keep-alive or frame-read timer expiry before
