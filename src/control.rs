@@ -2,6 +2,7 @@
 use std::{io, marker::PhantomData};
 
 use ntex_error::Failure;
+use ntex_io::CloseReason;
 use ntex_service::{Ctx, Service, ServiceFactory};
 
 use crate::error;
@@ -15,6 +16,10 @@ pub enum Control<E> {
     ///
     /// The control service will receive this message only once.
     /// After receiving this message dispatcher stops.
+    ///
+    /// The message waits for a `WrBackpressure` message that is still being
+    /// handled. The handler is cancelled if it does not complete within the io
+    /// shutdown timeout (`IoConfig::set_shutdown_timeout()`).
     Stop(Reason<E>),
 }
 
@@ -48,6 +53,17 @@ impl<E> Control<E> {
     /// Create a terminal protocol-error notification.
     pub(super) fn proto(err: error::MqttProtocolError) -> Self {
         Control::Stop(Reason::Protocol(ProtocolError::new(err)))
+    }
+
+    /// Returns the io close reason of a stop message.
+    pub(super) fn close_reason(&self) -> Option<CloseReason> {
+        match self {
+            Control::WrBackpressure(_) => None,
+            Control::Stop(Reason::Error(_)) => Some(CloseReason::Service),
+            Control::Stop(Reason::Protocol(err)) => Some(err.err.close_reason()),
+            Control::Stop(Reason::PeerGone(PeerGone(None))) => Some(CloseReason::PeerGone),
+            Control::Stop(Reason::PeerGone(PeerGone(Some(_)))) => Some(CloseReason::Io),
+        }
     }
 }
 

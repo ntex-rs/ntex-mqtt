@@ -1,6 +1,7 @@
 use std::{cell::Cell, cell::RefCell, marker::PhantomData, num::NonZero, num::NonZeroU16, rc::Rc};
 
 use ntex_bytes::ByteString;
+use ntex_io::CloseReason;
 use ntex_service::{BindCtx, Ctx, Service, cfg::Cfg};
 use ntex_util::{HashMap, future::Either, future::join, hash_map};
 
@@ -356,6 +357,7 @@ where
                 } else {
                     // don't send disconnect if we received one and close connection
                     self.inner.sink.is_disconnect_sent();
+                    self.inner.sink.set_close_reason(CloseReason::PeerGone);
                     self.inner.sink.close(None);
                     self.inner
                         .control(ProtocolMessage::dis(*pkt, size), ctx)

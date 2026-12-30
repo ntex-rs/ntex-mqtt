@@ -114,7 +114,12 @@ where
         let (st, io) = req.unpack();
         let tag = io.tag();
 
-        let (io, codec, session, keepalive) = self.connect.call((io, st), ctx.st()).await?;
+        let io_ref = io.get_ref();
+        let (io, codec, session, keepalive) = self
+            .connect
+            .call((io, st), ctx.st())
+            .await
+            .inspect_err(|err| io_ref.set_close_reason(err.close_reason()))?;
         log::trace!("{tag}: Connection handshake succeeded");
 
         let control = self

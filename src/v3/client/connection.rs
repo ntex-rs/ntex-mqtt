@@ -1,7 +1,7 @@
 #![allow(clippy::let_underscore_future)]
 use std::{fmt, marker::PhantomData, rc::Rc};
 
-use ntex_io::IoBoxed;
+use ntex_io::{CloseReason, IoBoxed};
 use ntex_router::{IntoPattern, Router, RouterBuilder};
 use ntex_service::pipeline::{Pipeline, PipelineState};
 use ntex_service::{BindCtx, Ctx, IntoService, Service, fn_service};
@@ -443,6 +443,7 @@ async fn keepalive_interval(sink: MqttSink, interval: Millis) {
             // PINGRESP is not received within the keep-alive interval,
             // the client closes the connection (MQTT 3.1.1, 3.1.2.10)
             log::debug!("PINGRESP is not received within {interval:?}, closing connection");
+            sink.set_close_reason(CloseReason::KeepAlive);
             sink.close();
             break;
         }

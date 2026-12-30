@@ -6,10 +6,11 @@ use std::num::{NonZeroU16, NonZeroU32};
 use std::sync::{Arc, Mutex, atomic::AtomicBool, atomic::Ordering::Relaxed};
 use std::{cell::RefCell, future::Future, pin::Pin, rc::Rc, time::Duration};
 
+use ntex::io::{CloseReason, IoConfig, testing::IoTest};
 use ntex::service::{Pipeline, Service, cfg::SharedCfg, fn_service};
 use ntex::time::{Millis, Seconds, sleep};
 use ntex::util::{BytePages, ByteString, Bytes, join_all, lazy};
-use ntex::{codec::Encoder, io::IoConfig, server};
+use ntex::{codec::Encoder, server};
 
 use ntex_mqtt::v3::codec::{self, Decoded, Encoded, Packet};
 use ntex_mqtt::v3::{
@@ -3614,6 +3615,32 @@ async fn test_client_protocol_errors() -> std::io::Result<()> {
     .await;
     assert!(reason.starts_with("PeerGone"), "{reason:?}");
     Ok(())
+}
+
+/// STATEMENT: A server connection closed by a client's `DISCONNECT` has the `CloseReason::PeerGone` reason.
+///
+/// HOW:
+/// - Run the server over an in-memory transport and send `CONNECT` followed by `DISCONNECT`.
+/// - Verify the server completes and compare the close reason.
+#[ntex::test]
+async fn test_disconnect_close_reason() {
+    let (client, server) = IoTest::create();
+    client.remote_buffer_cap(1024);
+    let io = ntex::io::Io::new(server, SharedCfg::new("MQTT"));
+    let io_ref = io.get_ref();
+    let srv = Pipeline::new(
+        (),
+        MqttServer::new(async |_: Publish| Ok::<_, TestError>(())).build(connect),
+    );
+    client.write(encode_pkts(vec![
+        Encoded::Packet(codec::Connect::default().client_id("user").into()),
+        Encoded::Packet(Packet::Disconnect),
+    ]));
+    ntex::time::timeout(Millis(5000), srv.call(io.boxed()))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(io_ref.close_reason(), Some(CloseReason::PeerGone));
 }
 
 /// STATEMENT: Generic server protocol acknowledgements answer pings and releases, while disconnect responses close the connection.

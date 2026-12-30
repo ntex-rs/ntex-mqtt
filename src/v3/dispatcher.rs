@@ -1,6 +1,7 @@
 use std::{cell::Cell, cell::RefCell, marker::PhantomData, num::NonZeroU16, rc::Rc};
 
 use ntex_error::{Failure, IntoFailure};
+use ntex_io::CloseReason;
 use ntex_service::{BindCtx, Ctx, Service, ServiceFactory, cfg::Cfg, pipeline::PipelineState};
 use ntex_util::services::buffer::{BufferService, BufferServiceError};
 use ntex_util::{HashMap, future::join, hash_map, services::inflight::InFlightService};
@@ -433,6 +434,7 @@ where
                 }
             }
             Decoded::Packet(Packet::Disconnect, _) => {
+                self.inner.sink.set_close_reason(CloseReason::PeerGone);
                 self.inner
                     .control(ProtocolMessage::remote_disconnect(), ctx)
                     .await

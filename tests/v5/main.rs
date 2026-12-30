@@ -7,11 +7,12 @@ use std::sync::{Arc, Mutex};
 use std::{cell::RefCell, rc::Rc};
 use std::{convert::Infallible, future::Future, pin::Pin, time::Duration};
 
+use ntex::io::{CloseReason, Framed, IoConfig, testing::IoTest};
 use ntex::service::pipeline::Pipeline;
 use ntex::service::{cfg::SharedCfg, fn_service};
 use ntex::time::{Millis, Seconds, sleep, timeout};
 use ntex::util::{BytePages, ByteString, Bytes, join, lazy};
-use ntex::{codec::Encoder, io::Framed, io::IoConfig, rt, server};
+use ntex::{codec::Encoder, rt, server};
 
 use ntex_mqtt::v5::codec::{self, Decoded, Encoded, Packet};
 use ntex_mqtt::v5::{
