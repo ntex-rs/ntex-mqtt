@@ -199,6 +199,8 @@ impl MqttServiceConfig {
     ///
     /// If peer sends publish with higher qos, the connection is terminated with
     /// `MqttProtocolError::ProtocolViolation` error (`SpecViolation::Connack_3_2_2_11`).
+    /// The v5 server also rejects connections with a higher will qos
+    /// (`SpecViolation::Will_3_2_2_12`).
     ///
     /// By default max qos is set to `AtLeastOnce`.
     pub fn set_max_qos(mut self, qos: QoS) -> Self {

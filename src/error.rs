@@ -232,6 +232,12 @@ pub enum SpecViolation {
     /// CONNECT Will Response Topic contains a wildcard character
     #[error("[MQTT-3.3.2-14] CONNECT packet's Will Response Topic contains wildcard character")]
     Will_3_3_2_14,
+    /// CONNECT Will `QoS` is greater than the Maximum `QoS` supported by the server
+    #[error("[MQTT-3.2.2-12] CONNECT packet's Will QoS exceeds the Maximum QoS of the server")]
+    Will_3_2_2_12,
+    /// CONNECT Will Retain is set while the server does not support retained messages
+    #[error("[MQTT-3.2.2-13] CONNECT packet's Will Retain is set, RETAIN is not supported")]
+    Will_3_2_2_13,
     /// DISCONNECT sent by the server contains a Session Expiry Interval
     #[error("[MQTT-3.14.2-*] The Session Expiry Interval must not be set on DISCONNECT by Server")]
     Disconnect_3_14_2_21,
@@ -248,8 +254,12 @@ impl SpecViolation {
             SpecViolation::Pub_3_3_4_7 | SpecViolation::Pub_3_3_4_9 => {
                 DisconnectReasonCode::ReceiveMaximumExceeded
             }
-            SpecViolation::Connack_3_2_2_11 => DisconnectReasonCode::QosNotSupported,
-            SpecViolation::Connack_3_2_2_14 => DisconnectReasonCode::RetainNotSupported,
+            SpecViolation::Connack_3_2_2_11 | SpecViolation::Will_3_2_2_12 => {
+                DisconnectReasonCode::QosNotSupported
+            }
+            SpecViolation::Connack_3_2_2_14 | SpecViolation::Will_3_2_2_13 => {
+                DisconnectReasonCode::RetainNotSupported
+            }
             SpecViolation::Connack_3_2_2_3_12 => {
                 DisconnectReasonCode::SubscriptionIdentifiersNotSupported
             }
@@ -328,6 +338,12 @@ impl SpecViolation {
             }
             SpecViolation::Will_3_3_2_14 => {
                 "[MQTT-3.3.2-14] CONNECT packet's Will Response Topic contains wildcard character"
+            }
+            SpecViolation::Will_3_2_2_12 => {
+                "[MQTT-3.2.2-12] CONNECT packet's Will QoS exceeds the Maximum QoS of the server"
+            }
+            SpecViolation::Will_3_2_2_13 => {
+                "[MQTT-3.2.2-13] CONNECT packet's Will Retain is set, RETAIN is not supported"
             }
             SpecViolation::Disconnect_3_14_2_21 => {
                 "[MQTT-3.14.2-*] The Session Expiry Interval must not be set on DISCONNECT by Server"
@@ -782,6 +798,8 @@ mod tests {
             (S::Will_4_7_3_1, R::ProtocolError),
             (S::Will_4_7_0_1, R::ProtocolError),
             (S::Will_3_3_2_14, R::ProtocolError),
+            (S::Will_3_2_2_12, R::QosNotSupported),
+            (S::Will_3_2_2_13, R::RetainNotSupported),
             (S::Disconnect_3_14_2_21, R::ProtocolError),
             (S::Disconnect_3_14_2_22, R::ProtocolError),
         ] {

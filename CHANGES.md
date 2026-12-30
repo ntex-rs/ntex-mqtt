@@ -48,6 +48,10 @@
 * v3, v5: Set the io close reason for timeouts, protocol and service errors, failed
   handshakes and a received `DISCONNECT`
 
+* v5: Server rejects a will above its `max_qos` (`AtLeastOnce` by default), or a retained
+  will if `retain_available` is `false`, previously the connection was accepted
+  [MQTT-3.2.2-12, MQTT-3.2.2-13]
+
 * v3, v5: Fix server sink sends and `ready()` waiting forever if the handshake or
   service creation fails, or the connection future is dropped. They now fail
 
