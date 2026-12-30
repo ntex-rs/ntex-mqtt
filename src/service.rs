@@ -33,8 +33,9 @@ pub trait SinkState {
 
 /// Fails waiting sends when the connection ends.
 ///
-/// The application can use the sink before the handshake completes. Nothing else wakes these
-/// sends if the handshake fails or the connection future is dropped.
+/// The application can use the sink before the handshake completes, or before a client is
+/// started. Nothing else wakes these sends if the handshake fails, or the client or the
+/// connection future is dropped.
 pub(crate) struct SinkGuard<T: SinkState>(Option<T>);
 
 impl<T: SinkState> SinkGuard<T> {

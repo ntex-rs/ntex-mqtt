@@ -55,6 +55,9 @@
 * v3, v5: Fix server sink sends and `ready()` waiting forever if the handshake or
   service creation fails, or the connection future is dropped. They now fail
 
+* v3, v5: Fix client sink sends and `ready()` waiting forever if the client is dropped,
+  before or after it is started, or `into_inner()` is called. They now fail
+
 ## [10.0.2] - 2026-11-17
 
 * Decode input received together with a keep-alive or frame-read timer expiry before
