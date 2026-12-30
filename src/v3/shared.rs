@@ -10,6 +10,7 @@ use crate::error::{DecodeError, EncodeError, MqttProtocolError, PayloadError, Se
 use crate::io::{FrameState, STREAM_TAG};
 use crate::payload::{OutgoingPayload, PayloadSource};
 use crate::send_queue::{self, SendQueue, SendQueueOwner, WaitSendPermit};
+use crate::service::SinkState;
 use crate::v3::codec::{self, Encoded, Publish};
 use crate::{QoS, types::packet_type};
 
@@ -752,6 +753,12 @@ impl SendQueueOwner for MqttShared {
 
     fn grant_send(&self) {
         self.grant(&self.queues.borrow());
+    }
+}
+
+impl SinkState for Rc<MqttShared> {
+    fn fail_sends(&self) {
+        self.clear_queues();
     }
 }
 

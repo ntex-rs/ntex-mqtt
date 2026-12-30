@@ -9,6 +9,7 @@ use ntex_util::{HashMap, channel::pool};
 use crate::io::{FrameState, STREAM_TAG};
 use crate::payload::{OutgoingPayload, PayloadSource};
 use crate::send_queue::{self, SendQueue, SendQueueOwner, WaitSendPermit};
+use crate::service::SinkState;
 use crate::v5::codec::{self, Decoded, Encoded, Packet, Publish};
 use crate::{QoS, error, error::SendPacketError, types::packet_type};
 
@@ -917,6 +918,12 @@ impl SendQueueOwner for MqttShared {
 
     fn grant_send(&self) {
         self.grant(&self.queues.borrow());
+    }
+}
+
+impl SinkState for Rc<MqttShared> {
+    fn fail_sends(&self) {
+        self.clear_queues();
     }
 }
 

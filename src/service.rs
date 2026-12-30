@@ -25,6 +25,38 @@ type ControlPipeline<AppSt, Codec, Cfg, Err, E> = PipelineFactory<
     Failure,
 >;
 
+/// Connection state shared with the application's sinks.
+pub trait SinkState {
+    /// Fails sends that wait for credit or for an acknowledgment.
+    fn fail_sends(&self);
+}
+
+/// Fails waiting sends when the connection ends.
+///
+/// The application can use the sink before the handshake completes. Nothing else wakes these
+/// sends if the handshake fails or the connection future is dropped.
+pub(crate) struct SinkGuard<T: SinkState>(Option<T>);
+
+impl<T: SinkState> SinkGuard<T> {
+    /// Guards the sends of a connection.
+    pub(crate) fn new(state: T) -> Self {
+        SinkGuard(Some(state))
+    }
+
+    /// Leaves waiting sends to the next owner of the connection.
+    pub(crate) fn disarm(mut self) {
+        self.0 = None;
+    }
+}
+
+impl<T: SinkState> Drop for SinkGuard<T> {
+    fn drop(&mut self) {
+        if let Some(state) = &self.0 {
+            state.fail_sends();
+        }
+    }
+}
+
 /// Protocol-specific service that handshakes a connection and runs its dispatcher.
 pub struct MqttServer<St, Im, AppSt, Codec: Encoder, Cfg, Err, E, T, M> {
     /// Handshake pipeline producing the negotiated codec and session.
@@ -99,8 +131,12 @@ where
             Res = Response<Codec>,
             Error = DispatcherError<E>,
         > + 'static,
-    Codec:
-        Decoder<Error = DecodeError> + Encoder<Error = EncodeError> + FrameState + Clone + 'static,
+    Codec: Decoder<Error = DecodeError>
+        + Encoder<Error = EncodeError>
+        + FrameState
+        + SinkState
+        + Clone
+        + 'static,
     Req: RequestState<IoBoxed, State = Im>,
 {
     type Res = ();
@@ -120,6 +156,7 @@ where
             .call((io, st), ctx.st())
             .await
             .inspect_err(|err| io_ref.set_close_reason(err.close_reason()))?;
+        let _guard = SinkGuard::new(codec.clone());
         log::trace!("{tag}: Connection handshake succeeded");
 
         let control = self
@@ -153,8 +190,10 @@ where
 mod tests {
     use std::{cell::Cell, rc::Rc};
 
+    use ntex_bytes::Bytes;
     use ntex_io::{Io, testing::IoTest};
     use ntex_service::{Pipeline, cfg::SharedCfg, fn_factory, fn_service};
+    use ntex_util::time::{Millis, sleep, timeout};
 
     use super::*;
 
@@ -250,6 +289,117 @@ mod tests {
             }
             assert_eq!(control_count.get(), 1);
             assert_eq!(publish_count.get(), usize::from(failure != Some("control")));
+        }
+    }
+
+    /// Starts a `QoS 1` publish and a readiness wait, and counts the ones that fail.
+    fn wait_on_sink(sink: &crate::v3::MqttSink, failed: &Rc<Cell<usize>>) {
+        let (sender, count) = (sink.clone(), failed.clone());
+        ntex::rt::spawn(async move {
+            let res = sender
+                .publish("test")
+                .send_at_least_once(Bytes::new())
+                .await;
+            count.set(count.get() + usize::from(res.is_err()));
+        });
+        let (sender, count) = (sink.clone(), failed.clone());
+        ntex::rt::spawn(async move {
+            let ready = sender.ready().await;
+            count.set(count.get() + usize::from(!ready));
+        });
+    }
+
+    /// Waits for both operations of [`wait_on_sink`] to fail.
+    async fn wait_failed(stage: &str, failed: &Cell<usize>) {
+        let res = timeout(Millis(1000), async {
+            while failed.get() != 2 {
+                sleep(Millis(5)).await;
+            }
+        })
+        .await;
+        assert!(res.is_ok(), "{stage}: {} of 2 sends failed", failed.get());
+    }
+
+    /// STATEMENT: Sends started by the handshake service fail if the handshake does not complete.
+    ///
+    /// HOW:
+    /// - Start a `QoS 1` publish and a readiness wait from the handshake service, both wait for the
+    ///   handshake.
+    /// - Refuse the connection, return a service error, or drop the connection future.
+    /// - Assert that both operations fail.
+    #[ntex::test]
+    async fn failed_handshake_releases_sink() {
+        for stage in ["refused", "error", "dropped"] {
+            let failed = Rc::new(Cell::new(0));
+            let failed2 = failed.clone();
+            let server = crate::v3::MqttServer::new(async |_: crate::v3::Publish| Ok::<_, ()>(()))
+                .build(async move |msg: crate::v3::Connect| {
+                    wait_on_sink(&msg.sink(), &failed2);
+                    sleep(Millis(25)).await;
+                    assert_eq!(failed2.get(), 0);
+                    match stage {
+                        "refused" => Ok(msg.not_authorized::<()>()),
+                        "error" => Err("handshake error"),
+                        _ => std::future::pending().await,
+                    }
+                });
+            let (client, peer) = IoTest::create();
+            client.remote_buffer_cap(1024);
+            let io = IoBoxed::from(Io::new(peer, SharedCfg::new("test")));
+            client.write(b"\x10\x0c\x00\x04MQTT\x04\x02\x00\x3c\x00\x00");
+
+            let pipeline = Pipeline::new((), server);
+            let res = timeout(Millis(250), pipeline.call(((), io))).await;
+            assert_eq!(res.is_err(), stage == "dropped");
+            assert!(!matches!(res, Ok(Ok(()))));
+            wait_failed(stage, &failed).await;
+        }
+    }
+
+    /// STATEMENT: Sends started after the handshake fail if the connection future ends early.
+    ///
+    /// HOW:
+    /// - Accept a connection that can send one `QoS 1` publish at a time. Start a publish that waits
+    ///   for its acknowledgment and a readiness wait from the control factory.
+    /// - Fail the control or the publish factory, or drop the future of a running connection.
+    /// - Assert that both operations fail.
+    #[ntex::test]
+    async fn dropped_connection_releases_sink() {
+        for stage in ["control", "publish", "running"] {
+            let failed = Rc::new(Cell::new(0));
+            let failed2 = failed.clone();
+            let publish = fn_factory(async move |_: &crate::v3::Session<()>| {
+                if stage == "publish" {
+                    Err(std::io::Error::other("publish"))
+                } else {
+                    Ok(fn_service(async |_: crate::v3::Publish| Ok::<_, ()>(())))
+                }
+            });
+            let control = fn_factory(async move |session: &crate::v3::Session<()>| {
+                wait_on_sink(session.sink(), &failed2);
+                sleep(Millis(25)).await;
+                assert_eq!(failed2.get(), 0);
+                if stage == "control" {
+                    Err(std::io::Error::other("control"))
+                } else {
+                    Ok(fn_service(async |_: Control<()>| {
+                        Ok::<_, ()>(None::<crate::v3::codec::Encoded>)
+                    }))
+                }
+            });
+            let server = crate::v3::MqttServer::new(publish).control(control).build(
+                async |msg: crate::v3::Connect| Ok::<_, ()>(msg.ack((), false).max_send(Some(1))),
+            );
+            let (client, peer) = IoTest::create();
+            client.remote_buffer_cap(1024);
+            let io = IoBoxed::from(Io::new(peer, SharedCfg::new("test")));
+            client.write(b"\x10\x0c\x00\x04MQTT\x04\x02\x00\x3c\x00\x00");
+
+            let pipeline = Pipeline::new((), server);
+            let res = timeout(Millis(250), pipeline.call(((), io))).await;
+            assert_eq!(res.is_err(), stage == "running");
+            assert!(!matches!(res, Ok(Ok(()))));
+            wait_failed(stage, &failed).await;
         }
     }
 }

@@ -48,6 +48,9 @@
 * v3, v5: Set the io close reason for timeouts, protocol and service errors, failed
   handshakes and a received `DISCONNECT`
 
+* v3, v5: Fix server sink sends and `ready()` waiting forever if the handshake or
+  service creation fails, or the connection future is dropped. They now fail
+
 ## [10.0.2] - 2026-11-17
 
 * Decode input received together with a keep-alive or frame-read timer expiry before
