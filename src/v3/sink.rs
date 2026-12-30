@@ -228,9 +228,9 @@ impl fmt::Debug for PublishBuilder {
 impl PublishBuilder {
     /// Sets the packet identifier for an acknowledged publish.
     ///
-    /// If unset, an identifier is generated when sending. Use either automatic
-    /// or manual identifier allocation consistently to avoid collisions; an
-    /// in-flight collision returns [`SendPacketError::PacketIdInUse`].
+    /// If unset, an identifier that is not in flight is generated when sending.
+    /// Sending fails with [`SendPacketError::PacketIdInUse`] if `id` is in flight,
+    /// including as an identifier generated for another packet.
     ///
     /// # Panics
     ///

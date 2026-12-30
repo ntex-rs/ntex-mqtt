@@ -96,7 +96,7 @@ pub struct MqttShared {
     queues: RefCell<MqttSharedQueues>,
     /// Sends waiting for send credit, encoded in queue order.
     send_queue: RefCell<SendQueue>,
-    /// Last generated packet identifier; reset to zero after allocating `u16::MAX`.
+    /// Last generated packet identifier, zero if none was generated.
     inflight_idx: Cell<u16>,
     /// Connection role, keep-alive state, and shutdown/callback markers.
     flags: Cell<Flags>,
@@ -362,19 +362,20 @@ impl MqttShared {
             .saturating_sub(self.queues.borrow().inflight.len() + self.send_queue.borrow().len())
     }
 
-    /// Allocates the next nonzero packet identifier, wrapping after `u16::MAX`.
+    /// Allocates the next nonzero packet identifier that is not in flight, wrapping after `u16::MAX`.
     ///
-    /// Does not skip identifiers still in flight; registration rejects collisions.
+    /// If every identifier is in flight, returns one of them and registration rejects it.
     pub(super) fn next_id(&self) -> num::NonZeroU16 {
-        let idx = self.inflight_idx.get() + 1;
-        let idx = if idx == u16::MAX {
-            self.inflight_idx.set(0);
-            u16::MAX
-        } else {
-            self.inflight_idx.set(idx);
-            idx
-        };
-        num::NonZeroU16::new(idx).unwrap()
+        let inflight = &self.queues.borrow().inflight;
+        let exhausted = inflight.len() >= usize::from(u16::MAX);
+        loop {
+            let id = self.inflight_idx.get().wrapping_add(1);
+            let id = num::NonZeroU16::new(id).unwrap_or(num::NonZeroU16::MIN);
+            self.inflight_idx.set(id.get());
+            if exhausted || !inflight.contains_key(&id) {
+                return id;
+            }
+        }
     }
 
     /// Preserves an explicit publish identifier or assigns the next generated one.
@@ -939,6 +940,112 @@ mod tests {
                 .unwrap();
         }
         assert_eq!(sink.credit(), 2);
+    }
+
+    /// STATEMENT: Generated packet identifiers skip the ones in flight, also after wraparound.
+    ///
+    /// HOW:
+    /// - Keep a `QoS 2` publish `1`, a subscription `2`, and a publish with explicit identifier `4`
+    ///   in flight, and position the generator immediately before `u16::MAX`.
+    /// - Send with every operation that generates an identifier and check that none of them fails.
+    /// - Check that the new identifiers are `u16::MAX`, `3`, `5`, `6`, and `7`.
+    #[ntex::test]
+    async fn test_packet_identifiers_skip_in_flight() {
+        use ntex_util::future::lazy;
+
+        /// Check that the operation is sent and waits for its acknowledgement
+        macro_rules! assert_sent {
+            ($fut:expr) => {{
+                let mut fut = Box::pin($fut);
+                assert!(lazy(|cx| fut.as_mut().poll(cx).is_pending()).await);
+                fut
+            }};
+        }
+
+        let (client, server) = IoTest::create();
+        client.remote_buffer_cap(1024);
+        let io = Io::new(server, SharedCfg::default());
+        let shared = Rc::new(MqttShared::new(
+            io.get_ref(),
+            codec::Codec::default(),
+            true,
+            Rc::default(),
+        ));
+        shared.set_cap(16);
+        let sink = crate::v3::MqttSink::new(shared.clone());
+        sink.publish_ack_cb(|_, _| {});
+        let publish = || sink.publish("a");
+        let subscribe = || {
+            sink.subscribe()
+                .topic_filter("a".into(), codec::QoS::AtMostOnce)
+                .send()
+        };
+        let in_flight = || {
+            let mut ids: Vec<_> = shared
+                .queues
+                .borrow()
+                .inflight
+                .keys()
+                .map(|id| id.get())
+                .collect();
+            ids.sort_unstable();
+            ids
+        };
+
+        let _qos2 = assert_sent!(publish().send_exactly_once(Bytes::new()));
+        let _sub = assert_sent!(subscribe());
+        publish()
+            .packet_id(4)
+            .send_at_least_once_no_block(Bytes::new())
+            .unwrap();
+        assert_eq!(in_flight(), [1, 2, 4]);
+
+        shared.inflight_idx.set(u16::MAX - 1);
+        publish().send_at_least_once_no_block(Bytes::new()).unwrap();
+        assert_eq!(in_flight(), [1, 2, 4, u16::MAX]);
+        let _qos1 = assert_sent!(publish().send_at_least_once(Bytes::new()));
+        assert_eq!(in_flight(), [1, 2, 3, 4, u16::MAX]);
+        let _sub = assert_sent!(subscribe());
+        let _unsub = assert_sent!(sink.unsubscribe().topic_filter("a".into()).send());
+        let (stream, _payload) = publish().stream_at_least_once(1);
+        let _stream = assert_sent!(stream);
+        assert_eq!(in_flight(), [1, 2, 3, 4, 5, 6, 7, u16::MAX]);
+    }
+
+    /// STATEMENT: Sending fails instead of searching forever if every packet identifier is in flight.
+    ///
+    /// HOW:
+    /// - Register all identifiers as in flight and check that a publish fails with `PacketIdInUse`.
+    /// - Release one identifier and check that the next publish uses it.
+    #[ntex::test]
+    async fn test_packet_identifiers_exhausted() {
+        let (_client, server) = IoTest::create();
+        let io = Io::new(server, SharedCfg::default());
+        let shared = Rc::new(MqttShared::new(
+            io.get_ref(),
+            codec::Codec::default(),
+            true,
+            Rc::default(),
+        ));
+        shared.set_cap(usize::MAX);
+        let sink = crate::v3::MqttSink::new(shared.clone());
+        sink.publish_ack_cb(|_, _| {});
+        let send = || sink.publish("a").send_at_least_once_no_block(Bytes::new());
+
+        for id in 1..=u16::MAX {
+            let id = num::NonZeroU16::new(id).unwrap();
+            shared
+                .queues
+                .borrow_mut()
+                .inflight
+                .insert(id, (None, AckType::Publish));
+        }
+        assert!(matches!(send(), Err(SendPacketError::PacketIdInUse(_))));
+
+        let free = num::NonZeroU16::new(500).unwrap();
+        shared.queues.borrow_mut().inflight.remove(&free);
+        assert_eq!(send(), Ok(()));
+        assert!(shared.queues.borrow().inflight.contains_key(&free));
     }
 
     /// STATEMENT: Internal write and credit readiness waits reject an already closed transport.
