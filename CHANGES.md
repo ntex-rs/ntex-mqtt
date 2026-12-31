@@ -121,6 +121,10 @@
   codes in `SUBACK` or `UNSUBACK` differs from the number of topic filters. Previously these
   were accepted [MQTT-3.2.2-4, MQTT-3.2.2-16, MQTT-3.8.4-6, MQTT-3.11.3-2]
 
+* v3: Client closes the connection if `CONNACK` reports a session after a clean session
+  request, or if the number of return codes in `SUBACK` differs from the number of topic
+  filters. Previously these were accepted [MQTT-3.2.2-1, MQTT-3.8.4-6]
+
 ## [10.0.2] - 2026-11-17
 
 * Decode input received together with a keep-alive or frame-read timer expiry before

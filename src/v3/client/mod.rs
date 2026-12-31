@@ -59,6 +59,8 @@ impl<A: Address> Connect<A> {
     #[inline]
     #[must_use]
     /// Request a fresh session and discard its state when the connection ends.
+    ///
+    /// The handshake fails if the broker reports an existing session.
     pub fn clean_session(mut self) -> Self {
         self.pkt.clean_session = true;
         self
