@@ -50,6 +50,9 @@ impl<A: Address> Connect<A> {
     #[inline]
     #[must_use]
     /// Set the client identifier sent in the `CONNECT` packet.
+    ///
+    /// The identifier is empty by default. The server must assign one in this case,
+    /// the handshake fails if `CONNACK` does not contain it.
     pub fn client_id<U>(mut self, client_id: U) -> Self
     where
         ByteString: From<U>,
@@ -63,6 +66,7 @@ impl<A: Address> Connect<A> {
     /// Request a fresh broker session instead of resuming stored session state.
     ///
     /// Session expiry remains controlled by the packet's session-expiry property.
+    /// The handshake fails if the broker reports an existing session.
     pub fn clean_start(mut self) -> Self {
         self.pkt.clean_start = true;
         self

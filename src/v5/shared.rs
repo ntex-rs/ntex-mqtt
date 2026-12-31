@@ -704,7 +704,8 @@ impl MqttShared {
         })
     }
 
-    /// Matches an ack to its flow, enforces PUBACK order, and advances or completes it.
+    /// Matches an ack to its flow, enforces PUBACK order and the number of SUBACK and
+    /// UNSUBACK reason codes, and advances or completes the flow.
     ///
     /// Successful PUBREC keeps the flow in flight until PUBCOMP and automatically sends
     /// PUBREL if its caller has gone away; completion returns send credit.
@@ -735,6 +736,24 @@ impl MqttShared {
                 pkt.packet_type(),
                 tp.expected_str(),
             ));
+        }
+
+        let violation = match (&pkt, tp) {
+            (Ack::Subscribe(ack), AckType::Subscribe(filters))
+                if ack.status.len() != filters as usize =>
+            {
+                Some(error::SpecViolation::Suback_3_8_4_6)
+            }
+            (Ack::Unsubscribe(ack), AckType::Unsubscribe(filters))
+                if ack.status.len() != filters as usize =>
+            {
+                Some(error::SpecViolation::Unsuback_3_11_3_2)
+            }
+            _ => None,
+        };
+        if let Some(err) = violation {
+            log::trace!("MQTT protocol error, {err}, packet id: {idx}");
+            return Err(error::MqttProtocolError::spec(err));
         }
 
         if let Ack::Receive(ref ack) = pkt
@@ -778,7 +797,7 @@ impl MqttShared {
         // is available for reuse (MQTT 5.0, 4.3.3)
         log::trace!("Ack packet with id: {idx}");
         let tx = queues.inflight.remove(&idx).and_then(|(tx, _)| tx);
-        if matches!(tp, AckType::Subscribe | AckType::Unsubscribe) {
+        if matches!(tp, AckType::Subscribe(_) | AckType::Unsubscribe(_)) {
             queues.subscribes -= 1;
         }
 
@@ -816,7 +835,7 @@ impl MqttShared {
                 Ok(()) => {
                     let (tx, rx) = self.pool.queue.channel();
                     queues.inflight.insert(id, (Some(tx), ack));
-                    if matches!(ack, AckType::Subscribe | AckType::Unsubscribe) {
+                    if matches!(ack, AckType::Subscribe(_) | AckType::Unsubscribe(_)) {
                         queues.subscribes += 1;
                     }
                     Ok(rx)
@@ -1093,10 +1112,10 @@ pub(super) enum AckType {
     Receive,
     /// PUBCOMP completing the `QoS 2` release handshake.
     Complete,
-    /// SUBACK carrying subscription results.
-    Subscribe,
-    /// UNSUBACK completing an unsubscribe operation.
-    Unsubscribe,
+    /// SUBACK carrying a result for each of this number of topic filters.
+    Subscribe(u32),
+    /// UNSUBACK carrying a result for each of this number of topic filters.
+    Unsubscribe(u32),
 }
 
 /// Received acknowledgment routed to the corresponding outbound operation.
@@ -1194,8 +1213,8 @@ impl Ack {
             (Ack::Publish(_), AckType::Publish)
             | (Ack::Receive(_), AckType::Receive)
             | (Ack::Complete(_), AckType::Complete)
-            | (Ack::Subscribe(_), AckType::Subscribe)
-            | (Ack::Unsubscribe(_), AckType::Unsubscribe) => true,
+            | (Ack::Subscribe(_), AckType::Subscribe(_))
+            | (Ack::Unsubscribe(_), AckType::Unsubscribe(_)) => true,
             (_, _) => false,
         }
     }
@@ -1208,8 +1227,8 @@ impl AckType {
             AckType::Publish => "Expected PUBACK packet",
             AckType::Receive => "Expected PUBREC packet",
             AckType::Complete => "Expected PUBCOMP packet",
-            AckType::Subscribe => "Expected SUBACK packet",
-            AckType::Unsubscribe => "Expected UNSUBACK packet",
+            AckType::Subscribe(_) => "Expected SUBACK packet",
+            AckType::Unsubscribe(_) => "Expected UNSUBACK packet",
         }
     }
 }

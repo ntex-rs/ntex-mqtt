@@ -10,6 +10,7 @@ use ntex_util::time::{Seconds, timeout_checked};
 use super::codec::{self, Decoded, Encoded, Packet};
 use super::{Connect, connection::Client, error::MqttClientError, error::MqttProtocolError};
 use crate::MqttServiceConfig;
+use crate::error::SpecViolation;
 use crate::v5::shared::{MqttShared, MqttSinkPool};
 
 /// Service that opens a transport and performs an MQTT 5 client handshake.
@@ -130,6 +131,8 @@ where
             .into();
         io_ref.set(Some(io.get_ref()));
         let keep_alive = pkt.keep_alive;
+        let clean_start = pkt.clean_start;
+        let has_client_id = !pkt.client_id.is_empty();
         let max_packet_size = pkt.max_packet_size.map_or(0, NonZero::get);
         let max_receive = pkt.receive_max.map_or(65535, NonZero::get);
         let topic_alias_max = pkt.topic_alias_max;
@@ -158,6 +161,9 @@ where
             Decoded::Packet(Packet::ConnectAck(pkt), ..) => {
                 log::trace!("Connect ack response from server: {pkt:#?}");
                 if pkt.reason_code == codec::ConnectAckReason::Success {
+                    check_connack(&pkt, clean_start, has_client_id)
+                        .map_err(|e| MqttClientError::from(MqttProtocolError::spec(e)))?;
+
                     // set max outbound (encoder) packet size
                     if let Some(size) = pkt.max_packet_size {
                         shared.codec.set_max_outbound_size(size);
@@ -201,6 +207,22 @@ where
             }
             Decoded::PayloadChunk(..) => unreachable!(),
         }
+    }
+}
+
+/// Check that `CONNACK` of an accepted connection is a valid response to `CONNECT`.
+fn check_connack(
+    ack: &codec::ConnectAck,
+    clean_start: bool,
+    has_client_id: bool,
+) -> Result<(), SpecViolation> {
+    // no session can exist for a client id that the server assigns [MQTT-3.2.2-16]
+    if ack.session_present && (clean_start || !has_client_id) {
+        Err(SpecViolation::Connack_3_2_2_4)
+    } else if !has_client_id && ack.assigned_client_id.is_none() {
+        Err(SpecViolation::Connack_3_2_2_16)
+    } else {
+        Ok(())
     }
 }
 
@@ -303,5 +325,87 @@ mod tests {
             }
             assert_eq!(io_ref.close_reason(), Some(reason), "{input:?}");
         }
+    }
+
+    /// STATEMENT: The client rejects an accepted connection if `CONNACK` contradicts its `CONNECT`.
+    ///
+    /// HOW:
+    /// - Connect with and without clean start and a client identifier, using preloaded acknowledgments.
+    /// - Compare the violation of a session reported to a client without session state, and of a missing
+    ///   assigned client identifier, and verify the connection is closed.
+    /// - Verify valid acknowledgments connect and a refused connection still reports its reason code.
+    #[ntex::test]
+    async fn test_invalid_connack() {
+        const ACCEPTED: &[u8] = b"\x20\x03\x00\x00\x00";
+        const SESSION: &[u8] = b"\x20\x03\x01\x00\x00";
+        const ASSIGNED: &[u8] = b"\x20\x07\x00\x00\x04\x12\x00\x01a";
+        const SESSION_ASSIGNED: &[u8] = b"\x20\x07\x01\x00\x04\x12\x00\x01a";
+        const REFUSED: &[u8] = b"\x20\x03\x00\x85\x00";
+
+        let no_session = Some(SpecViolation::Connack_3_2_2_4);
+        let no_client_id = Some(SpecViolation::Connack_3_2_2_16);
+
+        for (clean_start, client_id, input, expected) in [
+            (true, "unit", ACCEPTED, None),
+            (true, "unit", SESSION, no_session),
+            (false, "unit", SESSION, None),
+            (false, "", ACCEPTED, no_client_id),
+            (true, "", ACCEPTED, no_client_id),
+            (false, "", ASSIGNED, None),
+            (false, "", SESSION_ASSIGNED, no_session),
+        ] {
+            let (io_ref, res) = connect_with_ack(clean_start, client_id, input).await;
+            let case = format!("{clean_start} {client_id:?} {input:?}");
+            if let Some(expected) = expected {
+                let err = res.map(|_| ()).unwrap_err();
+                assert!(
+                    matches!(&*err, MqttClientError::Protocol(e) if *e == MqttProtocolError::spec(expected)),
+                    "{case}: {err:?}"
+                );
+                assert!(!io_ref.is_active(), "{case}");
+            } else {
+                assert!(res.unwrap().sink().is_open(), "{case}");
+            }
+        }
+
+        let (_, res) = connect_with_ack(false, "", REFUSED).await;
+        let err = res.map(|_| ()).unwrap_err();
+        assert!(matches!(
+            &*err,
+            MqttClientError::Ack(ack) if ack.reason_code == codec::ConnectAckReason::ClientIdentifierNotValid
+        ));
+    }
+
+    /// Runs the client handshake against a transport that already contains the server response.
+    async fn connect_with_ack(
+        clean_start: bool,
+        client_id: &'static str,
+        ack: &[u8],
+    ) -> (
+        IoRef,
+        Result<Client, Error<MqttClientError<Box<codec::ConnectAck>>>>,
+    ) {
+        let (peer, transport) = IoTest::create();
+        peer.remote_buffer_cap(1024);
+        peer.write(ack);
+        let io = Io::new(transport, SharedCfg::new("test"));
+        let io_ref = io.get_ref();
+        let io = Cell::new(Some(io));
+        let connector = Pipeline::new(
+            SharedCfg::default(),
+            MqttConnector::new().connector(fn_service(
+                async move |_: connect::Connect<&'static str>| {
+                    Ok::<_, Error<connect::ConnectError>>(io.take().unwrap())
+                },
+            )),
+        );
+        let res = connector
+            .call(
+                Connect::new("broker")
+                    .client_id(client_id)
+                    .packet(|pkt| pkt.clean_start = clean_start),
+            )
+            .await;
+        (io_ref, res)
     }
 }

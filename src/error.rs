@@ -182,6 +182,12 @@ pub enum SpecViolation {
     /// UNSUBSCRIBE is received with a packet id that is already in use
     #[error("[MQTT-2.2.1-3] UNSUBSCRIBE received with packet id that is already in use")]
     PacketId_2_2_1_3_Unsub,
+    /// CONNACK reports an existing session, but the client does not have session state
+    #[error("[MQTT-3.2.2-4] CONNACK with Session Present, client does not have a session")]
+    Connack_3_2_2_4,
+    /// CONNACK does not assign a client id, but the client id in CONNECT is empty
+    #[error("[MQTT-3.2.2-16] CONNACK without Assigned Client Identifier for an empty client id")]
+    Connack_3_2_2_16,
     /// Topic alias is greater than the Topic Alias Maximum sent in CONNECT
     #[error("[MQTT-3.1.2-26] Topic alias is greater than max allowed")]
     Connect_3_1_2_26,
@@ -223,6 +229,12 @@ pub enum SpecViolation {
     /// No Local option is set on a shared subscription
     #[error("[MQTT-3.8.3-4] No Local is set on a Shared Subscription")]
     Subs_3_8_3_4,
+    /// Number of reason codes in SUBACK differs from the number of topic filters in SUBSCRIBE
+    #[error("[MQTT-3.8.4-6] SUBACK does not contain a reason code for each topic filter")]
+    Suback_3_8_4_6,
+    /// Number of reason codes in UNSUBACK differs from the number of topic filters in UNSUBSCRIBE
+    #[error("[MQTT-3.11.3-2] UNSUBACK does not contain a reason code for each topic filter")]
+    Unsuback_3_11_3_2,
     /// CONNECT Will Topic is empty
     #[error("[MQTT-4.7.3-1] CONNECT packet's Will Topic is empty")]
     Will_4_7_3_1,
@@ -271,12 +283,16 @@ impl SpecViolation {
             SpecViolation::PacketId_2_2_1_3_Pub
             | SpecViolation::PacketId_2_2_1_3_Sub
             | SpecViolation::PacketId_2_2_1_3_Unsub
+            | SpecViolation::Connack_3_2_2_4
+            | SpecViolation::Connack_3_2_2_16
             | SpecViolation::Pub_3_3_2_2
             | SpecViolation::Pub_3_3_2_14
             | SpecViolation::Pub_3_3_4_6
             | SpecViolation::Subs_4_7_1
             | SpecViolation::Subs_4_8_2
             | SpecViolation::Subs_3_8_3_4
+            | SpecViolation::Suback_3_8_4_6
+            | SpecViolation::Unsuback_3_11_3_2
             | SpecViolation::Will_4_7_3_1
             | SpecViolation::Will_4_7_0_1
             | SpecViolation::Will_3_3_2_14
@@ -296,6 +312,12 @@ impl SpecViolation {
             }
             SpecViolation::PacketId_2_2_1_3_Unsub => {
                 "[MQTT-2.2.1-3] UNSUBSCRIBE received with packet id that is already in use"
+            }
+            SpecViolation::Connack_3_2_2_4 => {
+                "[MQTT-3.2.2-4] CONNACK with Session Present, client does not have a session"
+            }
+            SpecViolation::Connack_3_2_2_16 => {
+                "[MQTT-3.2.2-16] CONNACK without Assigned Client Identifier for an empty client id"
             }
             SpecViolation::Connect_3_1_2_26 => {
                 "[MQTT-3.1.2-26] Topic alias is greater than max allowed"
@@ -331,6 +353,12 @@ impl SpecViolation {
             }
             SpecViolation::Subs_3_8_3_4 => {
                 "[MQTT-3.8.3-4] No Local is set on a Shared Subscription"
+            }
+            SpecViolation::Suback_3_8_4_6 => {
+                "[MQTT-3.8.4-6] SUBACK does not contain a reason code for each topic filter"
+            }
+            SpecViolation::Unsuback_3_11_3_2 => {
+                "[MQTT-3.11.3-2] UNSUBACK does not contain a reason code for each topic filter"
             }
             SpecViolation::Will_4_7_3_1 => "[MQTT-4.7.3-1] CONNECT packet's Will Topic is empty",
             SpecViolation::Will_4_7_0_1 => {
