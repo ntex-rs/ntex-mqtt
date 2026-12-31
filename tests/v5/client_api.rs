@@ -526,6 +526,59 @@ async fn test_client_protocol_message() {
     wait_until(|| !sink.is_open()).await;
 }
 
+/// STATEMENT: The client handler of a server `DISCONNECT` is not cancelled and completes before
+/// the stop message.
+///
+/// HOW:
+/// - The server disconnects the client on a publish. The client handler is slower than two io
+///   shutdown timeouts of one second.
+/// - Assert the stop message follows the completed handler.
+#[ntex::test]
+async fn test_client_slow_disconnect_handler() {
+    let srv = server::test_server(async |_| {
+        MqttServer::new(async |con: &Session<St>| {
+            let sink = con.sink().clone();
+            Ok::<_, Infallible>(fn_service(async move |msg: Publish| {
+                sink.close_with_reason(codec::Disconnect::default());
+                Ok::<_, TestError>(msg.ack())
+            }))
+        })
+        .build(connect)
+    });
+    let client = connect_client(srv.addr()).await;
+    let sink = client.sink();
+    let log = Rc::new(RefCell::new(Vec::new()));
+    let (log2, log3) = (log.clone(), log.clone());
+
+    rt::spawn(async move {
+        let _ = client
+            .start_with_control(
+                fn_service(async move |msg: client::ProtocolMessage| {
+                    assert!(matches!(msg, client::ProtocolMessage::Disconnect(_)));
+                    log2.borrow_mut().push("disconnect");
+                    sleep(Millis(2500)).await;
+                    log2.borrow_mut().push("disconnect done");
+                    Ok::<_, AckError>(msg.ack())
+                }),
+                fn_service(async move |msg: Control<AckError>| {
+                    assert!(matches!(msg, Control::Stop(Reason::PeerGone(_))));
+                    log3.borrow_mut().push("stop");
+                    Ok::<_, AckError>(None)
+                }),
+            )
+            .await;
+    });
+
+    sink.publish("test")
+        .send_at_most_once(Bytes::new())
+        .await
+        .unwrap();
+    wait_until(|| !log.borrow().is_empty()).await;
+    sleep(Millis(2500)).await;
+    wait_until(|| log.borrow().contains(&"stop")).await;
+    assert_eq!(*log.borrow(), ["disconnect", "disconnect done", "stop"]);
+}
+
 /// STATEMENT: A client protocol-service error reaches the custom control service and
 /// terminates the pending publish.
 ///

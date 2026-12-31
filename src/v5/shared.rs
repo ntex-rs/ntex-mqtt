@@ -38,6 +38,8 @@ bitflags::bitflags! {
         const CLIENT          = 0b1_0000_0000; // Client side of the connection
         /// Set after PINGREQ until the matching PINGRESP is received.
         const PING_PENDING    = 0b10_0000_0000; // PINGREQ is sent, PINGRESP is expected
+        /// Records that the application handler of the received DISCONNECT is called.
+        const DISCONNECT_TAKEN = 0b100_0000_0000;
     }
 }
 
@@ -419,6 +421,13 @@ impl MqttShared {
     /// Returns whether a new publish can claim credit without bypassing queued publishes.
     fn has_credit(&self) -> bool {
         self.send_queue.borrow().is_empty() && self.credit() > 0
+    }
+
+    /// Records that the application handler of the received DISCONNECT is called.
+    pub(super) fn set_disconnect_taken(&self) {
+        let mut flags = self.flags.get();
+        flags.insert(Flags::DISCONNECT_TAKEN);
+        self.flags.set(flags);
     }
 
     /// Claims the DISCONNECT marker and returns whether it was already set.
@@ -1016,6 +1025,17 @@ impl FrameState for MqttShared {
     #[inline]
     fn is_partial(&self) -> bool {
         self.codec.is_payload_pending()
+    }
+
+    #[inline]
+    fn is_last(&self, item: &Decoded) -> bool {
+        // no packets follow DISCONNECT [MQTT-3.14.4-1, MQTT-3.14.4-2]
+        matches!(item, Decoded::Packet(Packet::Disconnect(_), _))
+    }
+
+    #[inline]
+    fn is_last_taken(&self) -> bool {
+        self.flags.get().contains(Flags::DISCONNECT_TAKEN)
     }
 
     #[inline]

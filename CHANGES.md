@@ -89,6 +89,11 @@
 
 * v5: Server ignores `PINGREQ` received after `DISCONNECT`
 
+* v3, v5: A received `DISCONNECT` is handled before `Control::Stop` and its handler is not
+  cancelled, it could be cancelled, skipped or delivered after `Control::Stop`. If the
+  message waits for other handlers longer than the io shutdown timeout, they are cancelled.
+  Packets after `DISCONNECT` are ignored [MQTT-3.14.4-1]
+
 ## [10.0.2] - 2026-11-17
 
 * Decode input received together with a keep-alive or frame-read timer expiry before

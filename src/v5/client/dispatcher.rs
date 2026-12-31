@@ -359,6 +359,8 @@ where
                     self.inner.sink.is_disconnect_sent();
                     self.inner.sink.set_close_reason(CloseReason::PeerGone);
                     self.inner.sink.close(None);
+                    // the service is called directly, nothing else can hold the message
+                    self.inner.sink.set_disconnect_taken();
                     self.inner
                         .control(ProtocolMessage::dis(*pkt, size), ctx)
                         .await

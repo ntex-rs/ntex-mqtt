@@ -13,6 +13,10 @@ pub enum ProtocolMessage {
     /// Release step of an incoming `QoS` 2 publication acknowledged with `PUBREC`.
     PublishRelease(PublishRelease),
     /// `Disconnect` packet from a server
+    ///
+    /// It is handled before [`Control::Stop`](crate::Control::Stop) and its handler is
+    /// not cancelled, a handler that never completes keeps the connection open. Packets
+    /// received after it are ignored.
     Disconnect(Disconnect),
     /// Ping request; broker `PINGREQ` packets are rejected rather than delivered here.
     Ping(Ping),

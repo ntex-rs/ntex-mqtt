@@ -66,7 +66,8 @@ use crate::types::QoS;
 /// If the connection closes during the pause, the service has the io shutdown
 /// timeout (`IoConfig::set_shutdown_timeout()`) to become ready for each packet
 /// received before that. Publishes are handled according to
-/// [`set_handle_qos_after_disconnect`].
+/// [`set_handle_qos_after_disconnect`]. The remaining packets are dropped after
+/// the timeout, except for `DISCONNECT`.
 ///
 /// [`set_max_queue`]: MqttServiceConfig::set_max_queue
 /// [`set_max_receive_size`]: MqttServiceConfig::set_max_receive_size

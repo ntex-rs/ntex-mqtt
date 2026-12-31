@@ -20,6 +20,15 @@ pub enum ProtocolMessage {
     /// Unsubscribe packet
     Unsubscribe(Unsubscribe),
     /// Disconnect packet
+    ///
+    /// It is handled before [`Control::Stop`](crate::Control::Stop) and its handler is
+    /// not cancelled, a handler that never completes keeps the connection open. Packets
+    /// received after it are ignored.
+    ///
+    /// The message waits for its turn. After the io shutdown timeout
+    /// (`IoConfig::set_shutdown_timeout()`) other running handlers are cancelled to let
+    /// it through. It is dropped if the service does not become ready within the same
+    /// time after that.
     Disconnect(Disconnect),
     /// Ping packet from a client
     Ping(Ping),

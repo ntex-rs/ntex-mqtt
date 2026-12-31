@@ -13,7 +13,7 @@ use ntex_util::{channel::condition::Condition, future::Either, future::select, s
 
 use self::timer::{Timer, Timers};
 use crate::config::MqttServiceConfig;
-use crate::control::Control;
+use crate::control::{Control, Reason};
 use crate::error::{DecodeError, DispatcherError, EncodeError, MqttProtocolError};
 
 /// The response queue is released once it is empty and its capacity is above
@@ -34,6 +34,8 @@ bitflags::bitflags! {
         const WR_ENABLED = 0b0000_0010;
         /// The control service was ready to take the stop message
         const STOP_TAKEN = 0b0000_0100;
+        /// Other calls are cancelled, the last item was waiting for them
+        const CALLS_CANCELLED = 0b0000_1000;
     }
 }
 
@@ -68,6 +70,23 @@ pub trait FrameState: Decoder + Encoder {
     fn is_ordered(&self, _: &<Self as Decoder>::Item) -> bool {
         true
     }
+
+    /// Returns `true` if the peer sends nothing after the item, such as
+    /// a disconnect.
+    ///
+    /// The dispatcher stops reading, waits for the call of the item and only
+    /// then sends the stop message.
+    fn is_last(&self, _: &<Self as Decoder>::Item) -> bool {
+        false
+    }
+
+    /// Returns `true` once the application handler of the last item is called,
+    /// the time it takes is not limited.
+    ///
+    /// Until then the call waits for other calls or for service readiness.
+    fn is_last_taken(&self) -> bool {
+        true
+    }
 }
 
 impl<T: FrameState> FrameState for Rc<T> {
@@ -82,6 +101,16 @@ impl<T: FrameState> FrameState for Rc<T> {
     #[inline]
     fn is_ordered(&self, item: &<T as Decoder>::Item) -> bool {
         (**self).is_ordered(item)
+    }
+
+    #[inline]
+    fn is_last(&self, item: &<T as Decoder>::Item) -> bool {
+        (**self).is_last(item)
+    }
+
+    #[inline]
+    fn is_last_taken(&self) -> bool {
+        (**self).is_last_taken()
     }
 }
 
@@ -194,11 +223,13 @@ where
 
 /// Dispatcher phases from normal decoding through service and transport shutdown.
 #[derive(Debug)]
-enum IoDispatcherState<Codec: FrameState, E: 'static, Err: 'static> {
+enum IoDispatcherState<Codec: FrameState + 'static, E: 'static, Err: 'static> {
     /// Check readiness, decode input, and dispatch requests.
     Processing,
     /// Flush buffered output while monitoring write timeout and request failures.
     Backpressure,
+    /// Wait for the call of the last item, then deliver the stop control call.
+    Last(ServiceCall<Codec, E>),
     /// Wait for pending backpressure handling, then deliver the stop control call.
     Stop(ControlCall<Codec, E, Err>),
     /// Shut down the request service, retaining the eventual dispatcher result.
@@ -413,7 +444,9 @@ where
 
         if matches!(
             inner.st,
-            IoDispatcherState::Processing | IoDispatcherState::Backpressure
+            IoDispatcherState::Processing
+                | IoDispatcherState::Backpressure
+                | IoDispatcherState::Last(_)
         ) {
             inner.poll_wr(cx);
         }
@@ -465,7 +498,7 @@ where
                     if let Err(err) = inner.poll_write_timeout(cx) {
                         inner.stop(Control::proto(err));
                     } else if let Err(err) = ready!(inner.io.poll_flush(cx, false)) {
-                        inner.stop(Control::peer_gone(Some(err)));
+                        inner.stop_peer_gone(Some(err));
                     } else {
                         // backpressure is released, service readiness is checked
                         // by the processing state
@@ -474,6 +507,7 @@ where
                         inner.poll_wr(cx);
                     }
                 }
+                IoDispatcherState::Last(_) => ready!(inner.poll_last(cx)),
                 // wait for the control service to handle the stop message
                 IoDispatcherState::Stop(_) => ready!(inner.poll_stop(cx)),
                 // shutdown service
@@ -512,6 +546,50 @@ where
         self.timers.active = Timer::Stopped;
         self.io.stop_timer();
         self.st = IoDispatcherState::Stop(self.control.call_static(msg));
+    }
+
+    /// Completes the call of the last item, then sends the stop message.
+    ///
+    /// The io shutdown timeout limits the wait for the application handler, not
+    /// the handler itself. The other calls are cancelled after the first timeout,
+    /// they can hold what the item waits for. The item is dropped after the second
+    /// one, the service is not ready.
+    fn poll_last(&mut self, cx: &mut Context<'_>) -> Poll<()> {
+        // service may rely on poll_ready for response results
+        if !self.flags.contains(Flags::READY_ERR)
+            && let Poll::Ready(Err(err)) = self.service.poll_ready(cx)
+        {
+            self.flags.insert(Flags::READY_ERR);
+            self.state.set_error(err);
+        }
+
+        let IoDispatcherState::Last(ref mut fut) = self.st else {
+            return Poll::Ready(());
+        };
+        if let Poll::Ready(res) = Pin::new(fut).poll(cx) {
+            self.state.write_result(res, self.io.as_ref(), &self.codec);
+        } else if self.codec.is_last_taken() {
+            return Poll::Pending;
+        } else {
+            ready!(self.poll_stop_timeout(cx));
+            if !self.flags.contains(Flags::CALLS_CANCELLED) {
+                log::trace!("{}: Last packet is waiting, cancel calls", self.io.tag());
+                self.flags.insert(Flags::CALLS_CANCELLED);
+                self.stopping.notify(());
+                drop(self.state.response.take());
+                self.stop_timeout = None;
+                return Poll::Ready(());
+            }
+            log::error!(
+                "{}: Service is not ready for the last packet, drop",
+                self.io.tag()
+            );
+        }
+
+        self.stop_timeout = None;
+        let msg = self.state.error.take();
+        self.stop(msg.unwrap_or_else(|| Control::peer_gone(None)));
+        Poll::Ready(())
     }
 
     /// Shuts down the service and io without the stop message.
@@ -638,11 +716,22 @@ where
         }
     }
 
+    /// Stops timers and calls the service with the last item.
+    fn call_last(&mut self, item: Request<Codec>) {
+        self.timers.active = Timer::Stopped;
+        self.io.stop_timer();
+        self.st = IoDispatcherState::Last(self.service.call_static(item));
+    }
+
     /// Starts a request, queues ordered responses, and spawns calls beyond the one polled locally.
     ///
     /// Spawned calls register their stop waiter before spawning so shutdown cannot
     /// miss cancelling a task that has not yet been polled.
     fn call_service(&mut self, cx: &mut Context<'_>, item: Request<Codec>) {
+        if self.codec.is_last(&item) {
+            self.call_last(item);
+            return;
+        }
         let ordered = self.codec.is_ordered(&item);
         // Reuse cached readiness unless the service has notified a change.
         let mut fut = self.service.call_static(item);
@@ -753,8 +842,31 @@ where
             }
             Poll::Ready(Err(DispatcherError::Protocol(err))) => Control::proto(err),
         };
-        self.stop(msg);
+        if let Control::Stop(Reason::PeerGone(err)) = msg {
+            self.stop_peer_gone(err.into());
+        } else {
+            self.stop(msg);
+        }
         Poll::Ready(PollService::Continue)
+    }
+
+    /// Stops the dispatcher after the io is closed, the last item is handled first
+    /// if it is received. Items before it are dropped.
+    fn stop_peer_gone(&mut self, err: Option<io::Error>) {
+        let mut item = self.held.take().map(|held| held.item);
+        loop {
+            if let Some(item) = item
+                && self.codec.is_last(&item)
+            {
+                self.call_last(item);
+                return;
+            }
+            item = self.io.decode(&self.codec).ok().flatten();
+            if item.is_none() {
+                self.stop(Control::peer_gone(err));
+                return;
+            }
+        }
     }
 
     /// Pauses reading while the service is not ready, returns the stop
@@ -2731,7 +2843,8 @@ mod tests {
         assert!(&data.load(Ordering::Relaxed));
     }
 
-    /// One-byte decoder with decode failure on `E`, encode failure on `X`, and unordered `q`.
+    /// One-byte decoder with decode failure on `E`, encode failure on `X`, unordered `q`,
+    /// and last item `z`.
     #[derive(Clone)]
     struct ByteCodec;
 
@@ -2754,6 +2867,10 @@ mod tests {
 
         fn is_ordered(&self, item: &Bytes) -> bool {
             item != "q"
+        }
+
+        fn is_last(&self, item: &Bytes) -> bool {
+            item == "z"
         }
     }
 
@@ -3856,6 +3973,54 @@ mod tests {
             assert_eq!(done.get(), !waits, "{data}");
             assert_stops(data, &done).await;
             assert_eq!(&calls.borrow()[..], ["1234"], "{data}");
+        }
+    }
+
+    /// STATEMENT: The last item received before the io closed is handled before the stop message,
+    /// even if the paused service does not take the items before it.
+    ///
+    /// HOW:
+    /// - Fill a one-entry queue with a call that never completes, then terminate the io with `z`
+    ///   buffered next, after other items, before another item, or after an undecodable one.
+    /// - Verify `z` is the only other call, it completes before the stop message, and it is not
+    ///   dispatched if it cannot be decoded.
+    #[ntex::test]
+    async fn last_item_after_io_closed() {
+        for (data, expected) in [
+            ("1z", "1 z z-done stop"),
+            ("123z", "1 z z-done stop"),
+            ("1z2", "1 z z-done stop"),
+            ("12Ez", "1 stop"),
+        ] {
+            let (client, server) = Io::create();
+            client.remote_buffer_cap(1024);
+            let log = Rc::new(RefCell::new(Vec::new()));
+            let (log2, log3) = (log.clone(), log.clone());
+            let (disp, io) = Dispatcher::new_debug(
+                nio::Io::new(server, max_queue_cfg(1)),
+                ByteCodec,
+                fn_service(async move |msg: Bytes| {
+                    log2.borrow_mut()
+                        .push(String::from_utf8(msg.to_vec()).unwrap());
+                    if msg != "z" {
+                        std::future::pending::<()>().await;
+                    }
+                    sleep(Millis(50)).await;
+                    log2.borrow_mut().push("z-done".to_string());
+                    Ok::<_, DispatcherError<()>>(None)
+                }),
+                fn_service(async move |_: Control<()>| {
+                    log3.borrow_mut().push("stop".to_string());
+                    Ok::<_, ()>(None)
+                }),
+            );
+            let done = spawn_disp(disp);
+            client.write(data);
+            sleep(Millis(25)).await;
+
+            io.terminate();
+            assert_stops(data, &done).await;
+            assert_eq!(log.borrow().join(" "), expected, "{data}");
         }
     }
 

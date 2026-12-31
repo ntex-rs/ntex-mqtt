@@ -20,6 +20,9 @@ pub enum Control<E> {
     /// The message waits for a `WrBackpressure` message that is still being
     /// handled. The handler is cancelled if it does not complete within the io
     /// shutdown timeout (`IoConfig::set_shutdown_timeout()`).
+    ///
+    /// If the peer sent `DISCONNECT`, the message is delivered after the
+    /// `ProtocolMessage::Disconnect` handler completes.
     Stop(Reason<E>),
 }
 
