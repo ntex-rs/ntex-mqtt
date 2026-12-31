@@ -812,7 +812,9 @@ impl SubscribeBuilder {
     ///
     /// The peer's receive maximum does not apply: this request waits for write
     /// capacity only and does not consume publish send credit. The returned packet
-    /// contains per-filter reason codes; inspect them for individual failures.
+    /// contains a reason code for each topic filter, in the same order; inspect them
+    /// for individual failures. An acknowledgement with a different number of codes
+    /// closes the connection.
     ///
     /// Only a client may send this packet; a server sink returns
     /// [`SendPacketError::NotAllowed`]. A closed connection cancels the wait with
@@ -837,7 +839,7 @@ impl SubscribeBuilder {
 
             let rx = shared.send_with_response(
                 packet.packet_id,
-                AckType::Subscribe,
+                AckType::Subscribe(packet.topic_filters.len() as u32),
                 codec::Packet::Subscribe(packet),
             )?;
             // wait ack from peer
@@ -912,7 +914,9 @@ impl UnsubscribeBuilder {
     ///
     /// The peer's receive maximum does not apply: this request waits for write
     /// capacity only and does not consume publish send credit. The returned packet
-    /// contains per-filter reason codes; inspect them for individual failures.
+    /// contains a reason code for each topic filter, in the same order; inspect them
+    /// for individual failures. An acknowledgement with a different number of codes
+    /// closes the connection.
     ///
     /// Only a client may send this packet; a server sink returns
     /// [`SendPacketError::NotAllowed`]. A closed connection cancels the wait with
@@ -936,7 +940,7 @@ impl UnsubscribeBuilder {
 
             let rx = shared.send_with_response(
                 packet.packet_id,
-                AckType::Unsubscribe,
+                AckType::Unsubscribe(packet.topic_filters.len() as u32),
                 codec::Packet::Unsubscribe(packet),
             )?;
             // wait ack from peer
@@ -1717,6 +1721,83 @@ mod tests {
         );
         assert!(sink.is_open());
         assert!(client.read_any().is_empty());
+    }
+
+    /// STATEMENT: `SUBACK` and `UNSUBACK` must contain one reason code for each requested topic filter.
+    ///
+    /// HOW:
+    /// - Send requests with two filters and acknowledge them with one, two, and three reason codes.
+    /// - Assert two codes complete the send and leave the sink open.
+    /// - Otherwise assert the specification violation, a `DISCONNECT` with `ProtocolError`, and a disconnected send.
+    #[ntex::test]
+    async fn test_suback_reason_count() {
+        use crate::error::{MqttProtocolError, SpecViolation};
+
+        for cnt in [1, 2, 3] {
+            // SUBSCRIBE
+            let (client, _io, shared, sink) = setup(16);
+            shared.set_client();
+            let mut f = pin!(
+                sink.subscribe(None)
+                    .topic_filter("a".into(), codec::SubscriptionOptions::default())
+                    .topic_filter("b".into(), codec::SubscriptionOptions::default())
+                    .send()
+            );
+            assert!(is_pending(&mut f).await);
+            assert!(!client.read().await.unwrap().is_empty());
+            let ack = codec::SubscribeAck {
+                packet_id: id(1),
+                properties: codec::UserProperties::default(),
+                reason_string: None,
+                status: vec![codec::SubscribeAckReason::GrantedQos0; cnt],
+            };
+            let res = shared.pkt_ack(Ack::Subscribe(ack.clone()));
+            if cnt == 2 {
+                assert_eq!(res, Ok(()));
+                assert_eq!(f.await, Ok(ack));
+                assert!(sink.is_open());
+            } else {
+                assert_eq!(
+                    res,
+                    Err(MqttProtocolError::spec(SpecViolation::Suback_3_8_4_6))
+                );
+                assert_eq!(f.await, Err(SendPacketError::Disconnected));
+                assert_eq!(client.read().await.unwrap(), b"\xe0\x02\x82\x00".as_ref());
+                assert!(!sink.is_open());
+            }
+
+            // UNSUBSCRIBE
+            let (client, _io, shared, sink) = setup(16);
+            shared.set_client();
+            let mut f = pin!(
+                sink.unsubscribe()
+                    .topic_filter("a".into())
+                    .topic_filter("b".into())
+                    .send()
+            );
+            assert!(is_pending(&mut f).await);
+            assert!(!client.read().await.unwrap().is_empty());
+            let ack = codec::UnsubscribeAck {
+                packet_id: id(1),
+                properties: codec::UserProperties::default(),
+                reason_string: None,
+                status: vec![codec::UnsubscribeAckReason::Success; cnt],
+            };
+            let res = shared.pkt_ack(Ack::Unsubscribe(ack.clone()));
+            if cnt == 2 {
+                assert_eq!(res, Ok(()));
+                assert_eq!(f.await, Ok(ack));
+                assert!(sink.is_open());
+            } else {
+                assert_eq!(
+                    res,
+                    Err(MqttProtocolError::spec(SpecViolation::Unsuback_3_11_3_2))
+                );
+                assert_eq!(f.await, Err(SendPacketError::Disconnected));
+                assert_eq!(client.read().await.unwrap(), b"\xe0\x02\x82\x00".as_ref());
+                assert!(!sink.is_open());
+            }
+        }
     }
 
     /// STATEMENT: Acknowledgements must match the current phase of each in-flight packet.

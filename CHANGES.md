@@ -116,6 +116,11 @@
   error) or `0x94` (topic alias `0`), previously it was `0x83`. Adds
   `DecodeError::ProtocolError` and `DecodeError::InvalidTopicAlias`
 
+* v5: Client closes the connection if `CONNACK` reports a session after a clean start, or
+  does not assign a client id when the client sent an empty one, or if the number of reason
+  codes in `SUBACK` or `UNSUBACK` differs from the number of topic filters. Previously these
+  were accepted [MQTT-3.2.2-4, MQTT-3.2.2-16, MQTT-3.8.4-6, MQTT-3.11.3-2]
+
 ## [10.0.2] - 2026-11-17
 
 * Decode input received together with a keep-alive or frame-read timer expiry before
