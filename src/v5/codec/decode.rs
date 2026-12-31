@@ -335,14 +335,14 @@ mod tests {
     /// STATEMENT: An empty publish topic is accepted only when a topic alias is present.
     ///
     /// HOW:
-    /// - Decode empty-topic publishes without an alias at two quality-of-service levels and expect rejection.
+    /// - Decode empty-topic publishes without an alias at two quality-of-service levels and expect `ProtocolError`.
     /// - Decode an aliased example and compare the full publish metadata with the expected alias and payload size.
     #[test]
     fn test_decode_publish_empty_topic() {
         // no topic alias
         assert_eq!(
             Publish::decode(&mut Bytes::from_static(b"\x00\x00\x00data"), 0x30, 4),
-            Err(DecodeError::MalformedPacket)
+            Err(DecodeError::ProtocolError)
         );
         assert_eq!(
             Publish::decode(
@@ -350,7 +350,7 @@ mod tests {
                 0x32,
                 4
             ),
-            Err(DecodeError::MalformedPacket)
+            Err(DecodeError::ProtocolError)
         );
         // topic alias
         assert_eq!(
@@ -481,27 +481,28 @@ mod tests {
     ///
     /// HOW:
     /// - Decode bodies containing only a packet identifier and an empty property block.
-    /// - Check both packet types return `MalformedPacket`.
+    /// - Check both packet types return `ProtocolError`.
     #[test]
     fn test_decode_empty_subscribe_packets() {
         assert_eq!(
             decode_packet(Bytes::from_static(b"\x12\x34\x00"), packet_type::SUBSCRIBE),
-            Err(DecodeError::MalformedPacket)
+            Err(DecodeError::ProtocolError)
         );
         assert_eq!(
             decode_packet(
                 Bytes::from_static(b"\x12\x34\x00"),
                 packet_type::UNSUBSCRIBE
             ),
-            Err(DecodeError::MalformedPacket)
+            Err(DecodeError::ProtocolError)
         );
     }
 
-    /// STATEMENT: Subscription options preserve permitted bits and reject reserved high bits.
+    /// STATEMENT: Subscription options preserve permitted bits and reject reserved bits and values.
     ///
     /// HOW:
     /// - Decode a filter with all supported option fields and compare the resulting `SubscriptionOptions`.
     /// - Set each reserved high bit in turn and check malformed-packet errors.
+    /// - Set the quality of service and retain handling to three and check protocol errors.
     #[test]
     fn test_decode_subscribe_options() {
         // all non-reserved subscription options bits
@@ -527,6 +528,16 @@ mod tests {
             assert_eq!(
                 decode_packet(src.freeze(), 0x82),
                 Err(DecodeError::MalformedPacket)
+            );
+        }
+
+        // QoS 3 and Retain Handling 3 are not allowed
+        for opts in [0b0000_0011, 0b0011_0000] {
+            let mut src = BytesMut::from(&b"\x12\x34\x00\x00\x04test"[..]);
+            src.extend_from_slice(&[opts]);
+            assert_eq!(
+                decode_packet(src.freeze(), 0x82),
+                Err(DecodeError::ProtocolError)
             );
         }
     }

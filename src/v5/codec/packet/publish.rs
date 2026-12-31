@@ -90,7 +90,7 @@ impl Publish {
         // unless a topic alias is used (MQTT 5.0, 3.3.2.3.4)
         ensure!(
             !topic.is_empty() || properties.topic_alias.is_some(),
-            DecodeError::MalformedPacket
+            DecodeError::ProtocolError
         );
 
         Ok(Self {
@@ -156,7 +156,7 @@ fn parse_publish_properties(src: &mut Bytes) -> Result<PublishProperties, Decode
             pt::CORR_DATA => correlation_data.read_value(prop_src)?,
             pt::SUB_ID => {
                 let id = utils::decode_variable_length_cursor_v5(prop_src)?;
-                subscription_ids.push(NonZeroU32::new(id).ok_or(DecodeError::MalformedPacket)?);
+                subscription_ids.push(NonZeroU32::new(id).ok_or(DecodeError::ProtocolError)?);
             }
             pt::TOPIC_ALIAS => topic_alias.read_value(prop_src)?,
             pt::USER => user_props.push(<(ByteString, ByteString)>::decode(prop_src)?),
@@ -166,7 +166,7 @@ fn parse_publish_properties(src: &mut Bytes) -> Result<PublishProperties, Decode
 
     Ok(PublishProperties {
         message_expiry_interval,
-        topic_alias,
+        topic_alias: utils::non_zero(topic_alias, DecodeError::InvalidTopicAlias)?,
         content_type,
         correlation_data,
         subscription_ids,
@@ -329,17 +329,17 @@ mod tests {
     ///
     /// HOW:
     /// - Place each malformed property block after a valid topic in a publish header.
-    /// - Decode it and compare with the expected malformed-packet or truncated-field error.
+    /// - Decode it and compare with the expected malformed-packet, protocol, topic-alias, or truncated-field error.
     #[test_case(b"\x7f", DecodeError::MalformedPacket; "unknown")]
-    #[test_case(b"\x01\x01\x01\x00", DecodeError::MalformedPacket; "duplicate_format")]
-    #[test_case(b"\x01\x02", DecodeError::MalformedPacket; "invalid_format")]
-    #[test_case(b"\x02\x00\x00\x00\x01\x02\x00\x00\x00\x02", DecodeError::MalformedPacket; "duplicate_expiry")]
-    #[test_case(b"\x03\x00\x00\x03\x00\x00", DecodeError::MalformedPacket; "duplicate_content_type")]
-    #[test_case(b"\x08\x00\x01a\x08\x00\x01b", DecodeError::MalformedPacket; "duplicate_response_topic")]
-    #[test_case(b"\x09\x00\x00\x09\x00\x00", DecodeError::MalformedPacket; "duplicate_correlation_data")]
-    #[test_case(b"\x23\x00\x01\x23\x00\x02", DecodeError::MalformedPacket; "duplicate_alias")]
-    #[test_case(b"\x23\x00\x00", DecodeError::MalformedPacket; "zero_alias")]
-    #[test_case(b"\x0b\x00", DecodeError::MalformedPacket; "zero_subscription_id")]
+    #[test_case(b"\x01\x01\x01\x00", DecodeError::ProtocolError; "duplicate_format")]
+    #[test_case(b"\x01\x02", DecodeError::ProtocolError; "invalid_format")]
+    #[test_case(b"\x02\x00\x00\x00\x01\x02\x00\x00\x00\x02", DecodeError::ProtocolError; "duplicate_expiry")]
+    #[test_case(b"\x03\x00\x00\x03\x00\x00", DecodeError::ProtocolError; "duplicate_content_type")]
+    #[test_case(b"\x08\x00\x01a\x08\x00\x01b", DecodeError::ProtocolError; "duplicate_response_topic")]
+    #[test_case(b"\x09\x00\x00\x09\x00\x00", DecodeError::ProtocolError; "duplicate_correlation_data")]
+    #[test_case(b"\x23\x00\x01\x23\x00\x02", DecodeError::ProtocolError; "duplicate_alias")]
+    #[test_case(b"\x23\x00\x00", DecodeError::InvalidTopicAlias; "zero_alias")]
+    #[test_case(b"\x0b\x00", DecodeError::ProtocolError; "zero_subscription_id")]
     #[test_case(b"\x03\x00\x02a", DecodeError::InvalidLength; "truncated_content_type")]
     #[test_case(b"\x09\x00\x02a", DecodeError::InvalidLength; "truncated_correlation_data")]
     fn test_malformed_publish_properties(properties: &'static [u8], error: DecodeError) {

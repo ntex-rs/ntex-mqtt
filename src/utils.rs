@@ -68,7 +68,7 @@ pub(super) trait Property {
 
 impl<T: Decode> Property for Option<T> {
     fn read_value(&mut self, src: &mut Bytes) -> Result<(), DecodeError> {
-        ensure!(self.is_none(), DecodeError::MalformedPacket); // property is set twice while not allowed
+        ensure!(self.is_none(), DecodeError::ProtocolError); // property is set twice while not allowed
         *self = Some(T::decode(src)?);
         Ok(())
     }
@@ -78,7 +78,7 @@ impl Decode for bool {
     fn decode(src: &mut Bytes) -> Result<Self, DecodeError> {
         ensure!(src.has_remaining(), DecodeError::InvalidLength); // expected more data within the field
         let v = src.get_u8();
-        ensure!(v <= 0x1, DecodeError::MalformedPacket); // value is invalid
+        ensure!(v <= 0x1, DecodeError::ProtocolError); // value is invalid
         Ok(v == 0x1)
     }
 }
@@ -100,7 +100,7 @@ impl Decode for u32 {
 
 impl Decode for NonZeroU32 {
     fn decode(src: &mut Bytes) -> Result<Self, DecodeError> {
-        let val = NonZeroU32::new(u32::decode(src)?).ok_or(DecodeError::MalformedPacket)?;
+        let val = NonZeroU32::new(u32::decode(src)?).ok_or(DecodeError::ProtocolError)?;
         Ok(val)
     }
 }
@@ -128,6 +128,14 @@ impl Decode for ByteString {
         ensure!(!bytes.contains(&0), DecodeError::MalformedPacket);
         ByteString::try_from(bytes).map_err(|()| DecodeError::Utf8Error)
     }
+}
+
+/// Reject zero as the value of an optional property.
+pub(crate) fn non_zero(
+    val: Option<u16>,
+    err: DecodeError,
+) -> Result<Option<NonZeroU16>, DecodeError> {
+    val.map(|val| NonZeroU16::new(val).ok_or(err)).transpose()
 }
 
 /// Consume a v5 property-length prefix and split off exactly that many property bytes.

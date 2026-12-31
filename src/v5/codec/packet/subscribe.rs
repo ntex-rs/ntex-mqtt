@@ -162,9 +162,9 @@ impl Subscribe {
             let prop_id = prop_src.get_u8();
             match prop_id {
                 pt::SUB_ID => {
-                    ensure!(sub_id.is_none(), DecodeError::MalformedPacket); // can't appear twice
+                    ensure!(sub_id.is_none(), DecodeError::ProtocolError); // can't appear twice
                     let val = utils::decode_variable_length_cursor_v5(prop_src)?;
-                    sub_id = Some(NonZeroU32::new(val).ok_or(DecodeError::MalformedPacket)?);
+                    sub_id = Some(NonZeroU32::new(val).ok_or(DecodeError::ProtocolError)?);
                 }
                 pt::USER => user_properties.push(UserProperty::decode(prop_src)?),
                 _ => return Err(DecodeError::MalformedPacket),
@@ -178,7 +178,7 @@ impl Subscribe {
             topic_filters.push((topic, opts));
         }
         // [MQTT-3.8.3-2] at least one topic filter is required (5.0, 3.8.3)
-        ensure!(!topic_filters.is_empty(), DecodeError::MalformedPacket);
+        ensure!(!topic_filters.is_empty(), DecodeError::ProtocolError);
 
         Ok(Self {
             packet_id,
@@ -227,7 +227,7 @@ impl Unsubscribe {
             topic_filters.push(ByteString::decode(src)?);
         }
         // [MQTT-3.10.3-2] at least one topic filter is required (5.0, 3.10.3)
-        ensure!(!topic_filters.is_empty(), DecodeError::MalformedPacket);
+        ensure!(!topic_filters.is_empty(), DecodeError::ProtocolError);
 
         Ok(Self {
             packet_id,
@@ -302,8 +302,10 @@ impl Decode for SubscriptionOptions {
         let val = src.get_u8();
         // [MQTT-3.8.3-5] reserved bits of subscription options must be zero (5.0, 3.8.3.1)
         ensure!(val & 0b1100_0000 == 0, DecodeError::MalformedPacket);
-        let qos = (val & 0b0000_0011).try_into()?;
-        let retain_handling = ((val & 0b0011_0000) >> 4).try_into()?;
+        // QoS 3 and Retain Handling 3 are Protocol Errors (MQTT 5.0, 3.8.3.1)
+        let qos = QoS::try_from(val & 0b0000_0011).map_err(|_| DecodeError::ProtocolError)?;
+        let retain_handling = RetainHandling::try_from((val & 0b0011_0000) >> 4)
+            .map_err(|_| DecodeError::ProtocolError)?;
         Ok(SubscriptionOptions {
             qos,
             no_local: val & 0b0000_0100 != 0,
@@ -584,7 +586,7 @@ mod tests {
     ///
     /// HOW:
     /// - Decode property blocks with a zero or repeated subscription identifier followed by a valid filter.
-    /// - Require `MalformedPacket` for both blocks.
+    /// - Require `ProtocolError` for both blocks.
     #[test]
     fn test_invalid_subscription_identifiers() {
         for input in [
@@ -593,7 +595,7 @@ mod tests {
         ] {
             assert_eq!(
                 Subscribe::decode(&mut Bytes::from_static(input)),
-                Err(DecodeError::MalformedPacket)
+                Err(DecodeError::ProtocolError)
             );
         }
     }

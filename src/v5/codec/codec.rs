@@ -1546,7 +1546,7 @@ mod tests {
     ///
     /// HOW:
     /// - Encode absent, one-byte, and zero limits, checking acceptance or rejection without output.
-    /// - Decode wire limits of one and zero and compare the property or malformed-packet error.
+    /// - Decode wire limits of one and zero and compare the property or protocol error.
     #[test]
     fn test_connack_max_packet_size_zero() {
         let codec = Codec::new();
@@ -1570,7 +1570,7 @@ mod tests {
         let mut src = BytesMut::from(&b"\x20\x08\x00\x00\x05\x27\x00\x00\x00\x00"[..]);
         assert_eq!(
             codec.decode(&mut src).err(),
-            Some(DecodeError::MalformedPacket)
+            Some(DecodeError::ProtocolError)
         );
     }
 
@@ -1579,6 +1579,7 @@ mod tests {
     /// HOW:
     /// - Decode and re-encode both permitted values and compare their exact wire bytes.
     /// - Check the absent default and reject explicitly encoded values of two and three.
+    /// - Repeat the property and require the same `ProtocolError`.
     #[test]
     fn test_connack_max_qos() {
         let codec = Codec::new();
@@ -1613,16 +1614,44 @@ mod tests {
             let mut src = BytesMut::from(&[0x20, 0x05, 0x00, 0x00, 0x02, 0x24, qos][..]);
             assert_eq!(
                 Codec::new().decode(&mut src).err(),
-                Some(DecodeError::MalformedPacket)
+                Some(DecodeError::ProtocolError)
             );
         }
+
+        let mut src = BytesMut::from(&b"\x20\x07\x00\x00\x04\x24\x01\x24\x01"[..]);
+        assert_eq!(
+            Codec::new().decode(&mut src).err(),
+            Some(DecodeError::ProtocolError)
+        );
+    }
+
+    /// STATEMENT: A connection acknowledgment cannot advertise a zero receive maximum.
+    ///
+    /// HOW:
+    /// - Decode acknowledgments with a receive maximum of one and zero.
+    /// - Compare the property of the first one and the `ProtocolError` of the second one.
+    #[test]
+    fn test_connack_receive_max_zero() {
+        let mut src = BytesMut::from(&b"\x20\x06\x00\x00\x03\x21\x00\x01"[..]);
+        let Some(Decoded::Packet(Packet::ConnectAck(ack), _)) =
+            Codec::new().decode(&mut src).unwrap()
+        else {
+            panic!()
+        };
+        assert_eq!(ack.receive_max.get(), 1);
+
+        let mut src = BytesMut::from(&b"\x20\x06\x00\x00\x03\x21\x00\x00"[..]);
+        assert_eq!(
+            Codec::new().decode(&mut src).err(),
+            Some(DecodeError::ProtocolError)
+        );
     }
 
     /// STATEMENT: Connection authentication data requires an authentication method.
     ///
     /// HOW:
     /// - Encode otherwise identical connections with and without a method, checking rejection without output.
-    /// - Decode matching wire examples and compare the recovered credentials or malformed-packet error.
+    /// - Decode matching wire examples and compare the recovered credentials or protocol error.
     #[test]
     fn test_connect_auth_data_requires_method() {
         let codec = Codec::new();
@@ -1647,7 +1676,7 @@ mod tests {
             Connect::decode(&mut Bytes::from_static(
                 b"\x00\x04MQTT\x05\x02\x00\x3C\x04\x16\x00\x01x\x00\x02id"
             )),
-            Err(DecodeError::MalformedPacket)
+            Err(DecodeError::ProtocolError)
         );
     }
 
@@ -1718,7 +1747,7 @@ mod tests {
             b"\xF0\x02\x18\x00",
             b"\xF0\x06\x18\x04\x16\x00\x01x",
         ] {
-            assert_eq!(decode(data), Err(DecodeError::MalformedPacket));
+            assert_eq!(decode(data), Err(DecodeError::ProtocolError));
         }
     }
 

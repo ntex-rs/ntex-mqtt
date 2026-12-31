@@ -201,12 +201,12 @@ impl ConnectAck {
                 pt::SESS_EXPIRY_INT => session_expiry_interval_secs.read_value(prop_src)?,
                 pt::RECEIVE_MAX => receive_max.read_value(prop_src)?,
                 pt::MAX_QOS => {
-                    ensure!(max_qos.is_none(), DecodeError::MalformedPacket); // property is set twice while not allowed
+                    ensure!(max_qos.is_none(), DecodeError::ProtocolError); // property is set twice while not allowed
                     ensure!(prop_src.has_remaining(), DecodeError::InvalidLength);
                     // Maximum QoS other than 0 or 1 is a Protocol Error (MQTT 5.0, 3.2.2.3.4),
                     // absent property means QoS 2
                     let qos = prop_src.get_u8();
-                    ensure!(qos <= 1, DecodeError::MalformedPacket);
+                    ensure!(qos <= 1, DecodeError::ProtocolError);
                     max_qos = Some(qos.try_into()?);
                 }
                 pt::RETAIN_AVAIL => retain_available.read_value(prop_src)?,
@@ -232,7 +232,8 @@ impl ConnectAck {
             session_present,
             reason_code,
             session_expiry_interval_secs,
-            receive_max: receive_max.unwrap_or(RECEIVE_MAX_DEFAULT),
+            receive_max: utils::non_zero(receive_max, DecodeError::ProtocolError)?
+                .unwrap_or(RECEIVE_MAX_DEFAULT),
             max_qos: max_qos.unwrap_or(QoS::ExactlyOnce),
             max_packet_size: max_packet_size.map(NonZeroU32::get),
             assigned_client_id,

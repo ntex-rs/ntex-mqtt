@@ -190,8 +190,9 @@ impl Connect {
         // (MQTT 5.0, 3.1.2.11.10)
         ensure!(
             auth_data.is_none() || auth_method.is_some(),
-            DecodeError::MalformedPacket
+            DecodeError::ProtocolError
         );
+        let receive_max = utils::non_zero(receive_max, DecodeError::ProtocolError)?;
 
         let client_id = ByteString::decode(src)?;
 
@@ -404,17 +405,21 @@ mod tests {
     ///
     /// HOW:
     /// - Insert each disallowed, duplicate, or invalid-valued property block into a `CONNECT` or its Will.
-    /// - Append otherwise valid client and Will fields and expect `MalformedPacket`.
-    #[test_case(false, b"\x03\x00\x00"; "connect_content_type")]
-    #[test_case(false, b"\x11\x00\x00\x00\x01\x11\x00\x00\x00\x02"; "duplicate_expiry")]
-    #[test_case(false, b"\x17\x01\x17\x00"; "duplicate_problem_info")]
-    #[test_case(false, b"\x17\x02"; "invalid_problem_info")]
-    #[test_case(false, b"\x19\x02"; "invalid_response_info")]
-    #[test_case(false, b"\x21\x00\x00"; "zero_receive_max")]
-    #[test_case(true, b"\x21\x00\x01"; "will_receive_max")]
-    #[test_case(true, b"\x18\x00\x00\x00\x01\x18\x00\x00\x00\x02"; "duplicate_will_delay")]
-    #[test_case(true, b"\x01\x02"; "invalid_will_format")]
-    fn test_malformed_connection_properties(will: bool, properties: &'static [u8]) {
+    /// - Append otherwise valid client and Will fields and compare the decoding error.
+    #[test_case(false, b"\x03\x00\x00", DecodeError::MalformedPacket; "connect_content_type")]
+    #[test_case(false, b"\x11\x00\x00\x00\x01\x11\x00\x00\x00\x02", DecodeError::ProtocolError; "duplicate_expiry")]
+    #[test_case(false, b"\x17\x01\x17\x00", DecodeError::ProtocolError; "duplicate_problem_info")]
+    #[test_case(false, b"\x17\x02", DecodeError::ProtocolError; "invalid_problem_info")]
+    #[test_case(false, b"\x19\x02", DecodeError::ProtocolError; "invalid_response_info")]
+    #[test_case(false, b"\x21\x00\x00", DecodeError::ProtocolError; "zero_receive_max")]
+    #[test_case(true, b"\x21\x00\x01", DecodeError::MalformedPacket; "will_receive_max")]
+    #[test_case(true, b"\x18\x00\x00\x00\x01\x18\x00\x00\x00\x02", DecodeError::ProtocolError; "duplicate_will_delay")]
+    #[test_case(true, b"\x01\x02", DecodeError::ProtocolError; "invalid_will_format")]
+    fn test_malformed_connection_properties(
+        will: bool,
+        properties: &'static [u8],
+        error: DecodeError,
+    ) {
         let mut input = Vec::from(&b"\x00\x04MQTT\x05"[..]);
         input.extend_from_slice(&[if will { 0x04 } else { 0x00 }, 0, 0]);
         if will {
@@ -427,9 +432,6 @@ mod tests {
         } else {
             input.extend_from_slice(b"\x00\x01c");
         }
-        assert_eq!(
-            Connect::decode(&mut Bytes::from(input)),
-            Err(DecodeError::MalformedPacket)
-        );
+        assert_eq!(Connect::decode(&mut Bytes::from(input)), Err(error));
     }
 }
