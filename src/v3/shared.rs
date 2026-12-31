@@ -79,6 +79,8 @@ bitflags::bitflags! {
 
         /// Records that a DISCONNECT send has been claimed, even if encoding fails.
         const DISCONNECT      = 0b0010_0000; // Disconnect frame is sent
+        /// Records that the application handler of the received DISCONNECT is called.
+        const DISCONNECT_TAKEN = 0b0100_0000;
         /// Marker for a dispatcher stop notification.
         const STOPPED         = 0b1000_0000; // DispatchItem::Stop() is sent
     }
@@ -340,6 +342,13 @@ impl MqttShared {
     /// exclude an outgoing stream, or reserve credit.
     pub(super) fn is_ready(&self) -> bool {
         self.send_queue.borrow().is_empty() && self.credit() > 0 && !self.io.is_wr_backpressure()
+    }
+
+    /// Records that the application handler of the received DISCONNECT is called.
+    pub(super) fn set_disconnect_taken(&self) {
+        let mut flags = self.flags.get();
+        flags.insert(Flags::DISCONNECT_TAKEN);
+        self.flags.set(flags);
     }
 
     /// Claims the DISCONNECT marker and returns whether it was already set.
@@ -801,6 +810,17 @@ impl FrameState for MqttShared {
     #[inline]
     fn is_partial(&self) -> bool {
         self.codec.is_payload_pending()
+    }
+
+    #[inline]
+    fn is_last(&self, item: &codec::Decoded) -> bool {
+        // no packets follow DISCONNECT [MQTT-3.14.4-1]
+        matches!(item, codec::Decoded::Packet(codec::Packet::Disconnect, _))
+    }
+
+    #[inline]
+    fn is_last_taken(&self) -> bool {
+        self.flags.get().contains(Flags::DISCONNECT_TAKEN)
     }
 
     #[inline]

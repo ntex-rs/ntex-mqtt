@@ -28,15 +28,25 @@ where
     Err: 'static,
 {
     /// Wraps the application `service`, `is_ping` selects messages that are not serialized.
-    pub(crate) fn new<S>(service: S, is_ping: fn(&Req) -> bool) -> Self
+    ///
+    /// `on_call` is called with each serialized message right before the application service
+    /// gets it.
+    pub(crate) fn new<S, F>(service: S, is_ping: fn(&Req) -> bool, on_call: F) -> Self
     where
         S: Service<St, Req, Res = Res, Error = Err> + 'static,
+        F: Fn(&Req) + 'static,
     {
         let service = Rc::new(PipelineState::new(service));
         let buffer = BufferService::new(
             BUFFER_SIZE,
             // limit number of in-flight messages
-            PipelineState::new(InFlightService::new(1, Shared(service.clone()))),
+            PipelineState::new(InFlightService::new(
+                1,
+                Shared {
+                    service: service.clone(),
+                    on_call,
+                },
+            )),
         );
         Self {
             service,
@@ -81,10 +91,15 @@ where
 /// Application service shared by the buffer and pings.
 ///
 /// Both use the same pipeline, so the service is bound once and has one readiness state.
-struct Shared<St, Req, Res, Err>(Rc<PipelineState<St, Req, Res, Err>>);
+struct Shared<St, Req, Res, Err, F> {
+    service: Rc<PipelineState<St, Req, Res, Err>>,
+    /// Called with a message before the application service.
+    on_call: F,
+}
 
-impl<St, Req, Res, Err> Service<St, Req> for Shared<St, Req, Res, Err>
+impl<St, Req, Res, Err, F> Service<St, Req> for Shared<St, Req, Res, Err, F>
 where
+    F: Fn(&Req) + 'static,
     St: 'static,
     Req: 'static,
     Res: 'static,
@@ -94,19 +109,21 @@ where
     type Error = Err;
 
     fn bind(&self, ctx: BindCtx<'_>) {
-        self.0.bind_to(&ctx);
+        self.service.bind_to(&ctx);
     }
 
     async fn ready(&self, ctx: Ctx<'_, Self, St>) -> Result<(), Err> {
-        self.0.ready(ctx.st()).await
+        self.service.ready(ctx.st()).await
     }
 
     async fn call(&self, req: Req, ctx: Ctx<'_, Self, St>) -> Result<Res, Err> {
-        self.0.call(req, ctx.st()).await
+        // the caller has checked readiness, the service gets the message now
+        (self.on_call)(&req);
+        self.service.call(req, ctx.st()).await
     }
 
     async fn shutdown(&self, ctx: Ctx<'_, Self, St>) {
-        self.0.shutdown(ctx.st()).await;
+        self.service.shutdown(ctx.st()).await;
     }
 }
 
@@ -187,7 +204,7 @@ mod tests {
                 let inner = Rc::new(Inner::default());
                 let srv = Pipeline::new(
                     (),
-                    ProtocolService::new(TestService(inner.clone()), |msg| *msg == PING),
+                    ProtocolService::new(TestService(inner.clone()), |msg| *msg == PING, |_| ()),
                 );
 
                 let mut fut1 = Box::pin(srv.call(first));

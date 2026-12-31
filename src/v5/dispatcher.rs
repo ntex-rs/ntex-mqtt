@@ -47,13 +47,21 @@ where
         let publish = publish.map_err(IntoFailure::fail)?;
         let control = control.map_err(IntoFailure::fail)?;
 
-        let control = ProtocolService::new(control, |msg| matches!(msg, ProtocolMessage::Ping(_)))
-            .map_err(|err| match err {
-                BufferServiceError::Service(e) => DispatcherError::Service(E::from(e)),
-                BufferServiceError::RequestCanceled => {
-                    DispatcherError::Protocol(MqttProtocolError::ReadTimeout)
+        let on_call = {
+            let sink = sink.clone();
+            move |msg: &ProtocolMessage| {
+                if matches!(msg, ProtocolMessage::Disconnect(_)) {
+                    sink.set_disconnect_taken();
                 }
-            });
+            }
+        };
+        let is_ping = |msg: &ProtocolMessage| matches!(msg, ProtocolMessage::Ping(_));
+        let control = ProtocolService::new(control, is_ping, on_call).map_err(|err| match err {
+            BufferServiceError::Service(e) => DispatcherError::Service(E::from(e)),
+            BufferServiceError::RequestCanceled => {
+                DispatcherError::Protocol(MqttProtocolError::ReadTimeout)
+            }
+        });
 
         Ok(Dispatcher::new(sink, publish, control, cfg))
     })
