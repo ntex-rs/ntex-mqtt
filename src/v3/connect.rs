@@ -5,9 +5,6 @@ use ntex_util::time::Seconds;
 
 use super::{Session, codec as mqtt, shared::MqttShared, sink::MqttSink};
 
-/// Idle timeout used when the client disables keep-alive or the handshake is rejected.
-const DEFAULT_KEEPALIVE: Seconds = Seconds(30);
-
 /// Keep-alive timeout for a keep-alive interval, 1.5 times of it rounded up
 ///
 /// Rounding down would close the connection before one and a half times
@@ -112,7 +109,7 @@ impl<St> Connect<St> {
         let keepalive = if pkt.keep_alive != 0 {
             keep_alive_timeout(pkt.keep_alive)
         } else {
-            DEFAULT_KEEPALIVE
+            io.cfg().keepalive_timeout()
         };
         let session = Session::new(st, MqttSink::new(shared.clone()), io.shared());
 
@@ -165,7 +162,7 @@ impl<St> Connect<St> {
             session_present: false,
             max_send: None,
             max_packet_size: None,
-            keepalive: DEFAULT_KEEPALIVE,
+            keepalive: Seconds::ZERO,
         }
     }
 }
@@ -213,7 +210,11 @@ impl<St> ConnectAck<St> {
     /// Set idle time-out for the connection in seconds.
     ///
     /// By default the timeout is 1.5 times the client's keep-alive, rounded up and
-    /// saturated at `u16::MAX` seconds, or 30 seconds if the client's keep-alive is zero.
+    /// saturated at `u16::MAX` seconds. If the client disables keep-alive (zero),
+    /// `IoConfig::set_keepalive_timeout()` is used, which is disabled by default.
+    ///
+    /// Zero disables the timeout. A client that disappears without closing the
+    /// connection is then noticed only when a write to it fails.
     ///
     /// See [`MqttServiceConfig`](crate::MqttServiceConfig#read-timeouts) for how
     /// keep-alive interacts with the frame read rate.
@@ -252,7 +253,7 @@ impl<St> ConnectAck<St> {
 mod tests {
     use std::rc::Rc;
 
-    use ntex_io::{Io, IoBoxed, testing::IoTest};
+    use ntex_io::{Io, IoBoxed, IoConfig, testing::IoTest};
     use ntex_service::cfg::SharedCfg;
 
     use super::*;
@@ -272,15 +273,27 @@ mod tests {
         assert_eq!(keep_alive_timeout(u16::MAX), Seconds(u16::MAX));
     }
 
-    /// STATEMENT: Accepted handshakes derive idle timeouts from client keep-alive or the fallback.
+    /// STATEMENT: The idle timeout follows the client's keep-alive, or the io configuration if
+    /// the client disables it.
     ///
     /// HOW:
-    /// - Create connections advertising zero and three seconds of keep-alive and acknowledge them.
-    /// - Assert the acknowledgments contain the default timeout and five seconds, respectively.
+    /// - Acknowledge clients with zero and three seconds of keep-alive, with the default io
+    ///   configuration and with a seven seconds keep-alive timeout.
+    /// - Assert that zero uses the configured timeout, none by default, and three seconds
+    ///   always result in five.
     #[ntex::test]
     async fn test_ack_keep_alive() {
-        for (keep_alive, timeout) in [(0, DEFAULT_KEEPALIVE), (3, Seconds(5))] {
-            let io = Io::new(IoTest::create().0, SharedCfg::new("test"));
+        let configured = IoConfig::new().set_keepalive_timeout(Seconds(7));
+        let default = SharedCfg::from(SharedCfg::new("test"));
+        let configured = SharedCfg::from(SharedCfg::new("test").add(configured));
+
+        for (cfg, keep_alive, timeout) in [
+            (&default, 0, Seconds::ZERO),
+            (&default, 3, Seconds(5)),
+            (&configured, 0, Seconds(7)),
+            (&configured, 3, Seconds(5)),
+        ] {
+            let io = Io::new(IoTest::create().0, cfg.clone());
             let shared = Rc::new(MqttShared::new(
                 io.get_ref(),
                 mqtt::Codec::default(),
