@@ -71,6 +71,8 @@ pub struct MqttShared {
     next_stream: Cell<u64>,
     /// Encoded non-publish packets buffered until the outgoing payload completes.
     deferred: Cell<Option<BytePages>>,
+    /// Deferred packets reached the write backpressure limit, the dispatcher stops reading.
+    deferred_full: Cell<bool>,
     /// Callback for nonblocking publishes; disconnects supply a synthetic ack and `true`.
     on_publish_ack: Cell<Option<Box<dyn Fn(codec::PublishAck, bool)>>>,
     /// Source through which the dispatcher delivers an incoming streaming payload.
@@ -162,6 +164,7 @@ impl MqttShared {
             streaming: Cell::new(None),
             next_stream: Cell::new(0),
             deferred: Cell::new(None),
+            deferred_full: Cell::new(false),
         }
     }
 
@@ -963,6 +966,9 @@ impl Encoder for MqttShared {
                     .take()
                     .unwrap_or_else(|| BytePages::new(self.io.cfg().write_size()));
                 let res = self.codec.encode_packet(pkt, &mut buf);
+                if buf.len() >= self.io.cfg().write_backpressure() {
+                    self.deferred_full.set(true);
+                }
                 self.deferred.set(Some(buf));
                 res
             }
@@ -972,6 +978,9 @@ impl Encoder for MqttShared {
                     && let Some(mut buf) = self.deferred.take()
                 {
                     buf.move_to(dst);
+                    if self.deferred_full.take() {
+                        self.io.notify_dispatcher();
+                    }
                 }
                 Ok(())
             }
@@ -1031,6 +1040,12 @@ impl FrameState for MqttShared {
     fn is_last(&self, item: &Decoded) -> bool {
         // no packets follow DISCONNECT [MQTT-3.14.4-1, MQTT-3.14.4-2]
         matches!(item, Decoded::Packet(Packet::Disconnect(_), _))
+    }
+
+    #[inline]
+    fn is_output_full(&self) -> bool {
+        // packets are not deferred after the connection starts closing
+        self.deferred_full.get() && self.io.is_active()
     }
 
     #[inline]

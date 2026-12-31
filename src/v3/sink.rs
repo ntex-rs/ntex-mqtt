@@ -301,6 +301,10 @@ impl PublishBuilder {
     /// through the returned `StreamingPayload`; no chunks are needed for zero.
     /// Dropping the sender with an incomplete payload terminates the connection.
     ///
+    /// Other packets are not written until the payload is complete, and reading can
+    /// pause meanwhile. Do not wait for packets from the same peer to produce the
+    /// payload; see [read pause](crate::MqttServiceConfig#read-pause).
+    ///
     /// Waits for any outgoing streaming payload to finish and for the write buffer
     /// to drain to the backpressure release threshold, without consuming send credit.
     /// Returns [`SendPacketError::Disconnected`] if the connection closes or the
