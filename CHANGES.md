@@ -101,6 +101,10 @@
   closed after 30 seconds. Use `IoConfig::set_keepalive_timeout()` or
   `ConnectAck::idle_timeout()` to limit them
 
+* v3, v5: Stop a paused connection after the peer closed, it could stay open forever.
+  The service has `IoConfig::set_read_closed_timeout()` (15 seconds by default) to become
+  ready, then unread packets are dropped, except for `DISCONNECT` [MQTT-3.14.4-3]
+
 ## [10.0.2] - 2026-11-17
 
 * Decode input received together with a keep-alive or frame-read timer expiry before

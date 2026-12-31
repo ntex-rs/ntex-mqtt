@@ -61,25 +61,34 @@ use crate::types::QoS;
 /// an ack from the same peer, for example a publish handler that awaits
 /// `send_at_least_once()` to the client it serves, can hold the pause forever:
 /// the ack cannot be read until the handler completes. No read timer runs
-/// during the pause and the peer closing the connection may not be noticed, the
-/// connection can stay open as long as the handler runs. Do not await acks from
-/// the same peer in handlers that can be paused, spawn the send or use
-/// `send_at_least_once_no_block()` instead.
+/// during the pause, the connection stays open as long as the handler runs and
+/// the peer does not close it. Do not await acks from the same peer in handlers
+/// that can be paused, spawn the send or use `send_at_least_once_no_block()`
+/// instead.
 ///
 /// The same applies to an outgoing streamed publish. Other packets cannot be
 /// written until its payload is complete, reading pauses if too many responses
 /// wait for that. Do not wait for packets from the same peer to produce the
 /// payload, and limit the time it takes.
 ///
-/// If the connection closes during the pause, the service has the io shutdown
-/// timeout (`IoConfig::set_shutdown_timeout()`) to become ready for each packet
-/// received before that. Publishes are handled according to
-/// [`set_handle_qos_after_disconnect`]. The remaining packets are dropped after
-/// the timeout, except for `DISCONNECT`.
+/// If the peer closes its sending side during the pause, it can still wait for
+/// responses. The service has [`set_read_closed_timeout`] (15 seconds by default)
+/// to become ready, the time restarts with every pause. After that the connection
+/// stops and packets that are not read yet are dropped, except for `DISCONNECT`.
+/// The close is not noticed if the runtime cannot detect it during a pause, or if
+/// the peer sent more than the socket buffer takes. The connection then stays open
+/// until the service is ready.
+///
+/// If the connection itself closes during the pause, for example after a reset,
+/// the service has the io shutdown timeout (`IoConfig::set_shutdown_timeout()`)
+/// to become ready for each packet received before that. Publishes are handled
+/// according to [`set_handle_qos_after_disconnect`]. The remaining packets are
+/// dropped after the timeout, except for `DISCONNECT`.
 ///
 /// [`set_max_queue`]: MqttServiceConfig::set_max_queue
 /// [`set_max_receive_size`]: MqttServiceConfig::set_max_receive_size
 /// [`set_max_payload_buffer_size`]: MqttServiceConfig::set_max_payload_buffer_size
+/// [`set_read_closed_timeout`]: ntex_io::IoConfig::set_read_closed_timeout
 /// [`set_handle_qos_after_disconnect`]: MqttServiceConfig::set_handle_qos_after_disconnect
 /// [`v3::ConnectAck::idle_timeout()`]: crate::v3::ConnectAck::idle_timeout
 /// [`v5::ConnectAck::keep_alive()`]: crate::v5::ConnectAck::keep_alive
