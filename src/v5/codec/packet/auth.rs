@@ -63,7 +63,7 @@ impl Auth {
             ensure!(!src.has_remaining(), DecodeError::InvalidLength);
         }
         // omitting Authentication Method is a Protocol Error (MQTT 5.0, 3.15.2.2.2)
-        ensure!(auth_method.is_some(), DecodeError::MalformedPacket);
+        ensure!(auth_method.is_some(), DecodeError::ProtocolError);
 
         Ok(Self {
             reason_code,

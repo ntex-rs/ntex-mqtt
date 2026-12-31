@@ -102,21 +102,28 @@ impl Disconnect {
 
     /// Creates a disconnect with a reason mapped from a protocol error.
     ///
-    /// Invalid lengths, oversized packets, keep-alive timeouts, and specification
-    /// violations have dedicated mappings; other errors use
-    /// `DisconnectReasonCode::ImplementationSpecificError`.
+    /// Decode errors, keep-alive timeouts, and specification violations use the reason
+    /// code defined by the specification. Encode errors, read and write timeouts, and
+    /// unexpected payload use `DisconnectReasonCode::ImplementationSpecificError`.
     pub fn from_proto_error(err: &MqttProtocolError) -> Self {
         Self {
             reason_code: match err {
-                MqttProtocolError::Decode(DecodeError::InvalidLength) => {
-                    DisconnectReasonCode::MalformedPacket
-                }
-                MqttProtocolError::Decode(DecodeError::MaxSizeExceeded { .. }) => {
-                    DisconnectReasonCode::PacketTooLarge
-                }
+                MqttProtocolError::Decode(e) => match e {
+                    DecodeError::MaxSizeExceeded { .. } => DisconnectReasonCode::PacketTooLarge,
+                    DecodeError::ProtocolError => DisconnectReasonCode::ProtocolError,
+                    DecodeError::InvalidTopicAlias => DisconnectReasonCode::TopicAliasInvalid,
+                    DecodeError::UnexpectedPayload => {
+                        DisconnectReasonCode::ImplementationSpecificError
+                    }
+                    _ => DisconnectReasonCode::MalformedPacket,
+                },
                 MqttProtocolError::KeepAliveTimeout => DisconnectReasonCode::KeepAliveTimeout,
                 MqttProtocolError::ProtocolViolation(e) => e.reason(),
-                _ => DisconnectReasonCode::ImplementationSpecificError,
+                MqttProtocolError::Encode(_)
+                | MqttProtocolError::ReadTimeout
+                | MqttProtocolError::WriteTimeout => {
+                    DisconnectReasonCode::ImplementationSpecificError
+                }
             },
             ..Default::default()
         }

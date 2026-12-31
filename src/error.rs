@@ -449,6 +449,12 @@ pub enum DecodeError {
     /// Packet cannot be parsed according to the protocol specification
     #[error("Malformed packet")]
     MalformedPacket,
+    /// Packet is parsed, but contains data that is not allowed by the MQTT 5.0 specification
+    #[error("Protocol error")]
+    ProtocolError,
+    /// Topic alias is 0
+    #[error("Invalid topic alias")]
+    InvalidTopicAlias,
     /// CONNECT packet's protocol level is not supported
     #[error("Unsupported protocol level")]
     UnsupportedProtocolLevel,

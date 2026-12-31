@@ -588,18 +588,29 @@ mod tests {
         assert_eq!(d.user_properties, vec![("a".into(), "b".into())]);
     }
 
-    /// STATEMENT: Protocol errors map to disconnect reasons with an implementation-specific fallback.
+    /// STATEMENT: Protocol errors map to the disconnect reasons defined by the specification.
     ///
     /// HOW:
-    /// - Convert length, size, keep-alive, specification-violation, and otherwise unmapped errors.
+    /// - Convert decode, encode, timeout, and specification-violation errors.
     /// - Compare each resulting reason code with its expected mapping.
     #[test]
     fn disconnect_from_proto_error() {
-        use crate::error::{MqttProtocolError as E, SpecViolation};
+        use crate::error::{EncodeError, MqttProtocolError as E, SpecViolation};
         use DisconnectReasonCode as R;
 
         for (err, code) in [
             (E::Decode(DecodeError::InvalidLength), R::MalformedPacket),
+            (E::Decode(DecodeError::MalformedPacket), R::MalformedPacket),
+            (E::Decode(DecodeError::Utf8Error), R::MalformedPacket),
+            (
+                E::Decode(DecodeError::UnsupportedPacketType),
+                R::MalformedPacket,
+            ),
+            (E::Decode(DecodeError::ProtocolError), R::ProtocolError),
+            (
+                E::Decode(DecodeError::InvalidTopicAlias),
+                R::TopicAliasInvalid,
+            ),
             (
                 E::Decode(DecodeError::MaxSizeExceeded {
                     size: 2,
@@ -610,8 +621,13 @@ mod tests {
             (E::KeepAliveTimeout, R::KeepAliveTimeout),
             (E::spec(SpecViolation::Connack_3_2_2_11), R::QosNotSupported),
             (E::ReadTimeout, R::ImplementationSpecificError),
+            (E::WriteTimeout, R::ImplementationSpecificError),
             (
-                E::Decode(DecodeError::MalformedPacket),
+                E::Encode(EncodeError::MalformedPacket),
+                R::ImplementationSpecificError,
+            ),
+            (
+                E::Decode(DecodeError::UnexpectedPayload),
                 R::ImplementationSpecificError,
             ),
         ] {

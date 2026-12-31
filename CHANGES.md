@@ -112,6 +112,10 @@
 * v3, v5: Client frees the connection state as soon as the connection closes, it was kept
   until the end of the keep-alive interval
 
+* v5: `DISCONNECT` for an invalid packet uses `0x81` (malformed packet), `0x82` (protocol
+  error) or `0x94` (topic alias `0`), previously it was `0x83`. Adds
+  `DecodeError::ProtocolError` and `DecodeError::InvalidTopicAlias`
+
 ## [10.0.2] - 2026-11-17
 
 * Decode input received together with a keep-alive or frame-read timer expiry before

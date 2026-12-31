@@ -280,10 +280,10 @@ mod tests {
     ///
     /// HOW:
     /// - Decode zero identifiers, duplicate reason strings, disallowed properties, and extra bytes.
-    /// - Compare both decoders' errors with the expected malformed-packet or length error.
+    /// - Compare both decoders' errors with the expected malformed-packet, protocol, or length error.
     #[test_case(b"\x00\x00", DecodeError::MalformedPacket; "zero_id")]
     #[test_case(b"\x00\x01\x00\x01\x7f", DecodeError::MalformedPacket; "unknown_property")]
-    #[test_case(b"\x00\x01\x00\x06\x1f\x00\x00\x1f\x00\x00", DecodeError::MalformedPacket; "duplicate_reason")]
+    #[test_case(b"\x00\x01\x00\x06\x1f\x00\x00\x1f\x00\x00", DecodeError::ProtocolError; "duplicate_reason")]
     #[test_case(b"\x00\x01\x00\x00\x01", DecodeError::InvalidLength; "trailing_data")]
     fn publish_ack_diagnostics_rejected(input: &'static [u8], error: DecodeError) {
         assert_eq!(
