@@ -14,7 +14,8 @@ use ntex_mqtt::{Control, MqttServiceConfig, QoS, Reason};
 /// Never completes within a test.
 const HANGS: Millis = Millis(60_000);
 
-/// Size of a message that does not fit into the socket buffers.
+/// Size of a message that does not fit into the socket buffers. Windows can accept one write of
+/// any size, but no more output after that.
 const LARGE: u32 = 16 * 1024 * 1024;
 
 /// Empty session state.
@@ -93,8 +94,8 @@ struct Case {
     publish_err: bool,
     /// Time until the protocol service is ready.
     not_ready: Millis,
-    /// The server sends a large message that enables write backpressure, the client does not
-    /// read it. Time the backpressure handler takes.
+    /// The server sends large messages until one enables write backpressure, the client does not
+    /// read them. Time the backpressure handler takes.
     backpressure: Option<Millis>,
 }
 
@@ -218,7 +219,12 @@ macro_rules! version {
                             let sink = msg.sink();
                             ntex::rt::spawn(async move {
                                 let data = Bytes::from(vec![0; LARGE as usize]);
-                                let _ = sink.publish("t").send_at_most_once(data).await;
+                                while sink
+                                    .publish("t")
+                                    .send_at_most_once(data.clone())
+                                    .await
+                                    .is_ok()
+                                {}
                             });
                         }
                         Ok::<_, TestError>($accept(msg))
@@ -378,7 +384,7 @@ async fn after_hanging_publish() {
 /// closed, the backpressure handler keeps running meanwhile.
 ///
 /// HOW:
-/// - The server sends a large message, the client does not read it. Wait until the backpressure
+/// - The server sends large messages, the client does not read them. Wait until the backpressure
 ///   handler is started, it takes 500 ms.
 /// - Send `DISCONNECT` and close the connection, the disconnect handler takes one second.
 /// - Assert the backpressure handler completes first, and the stop message is the last one.
