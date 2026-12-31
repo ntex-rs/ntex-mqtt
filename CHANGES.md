@@ -97,6 +97,10 @@
 * v3, v5: Limit memory used by responses that wait for an outgoing streamed publish to
   complete. Reading pauses once they reach `IoConfig::set_write_backpressure()`
 
+* v3: Server does not close idle clients that disable keep-alive (`0`), previously they were
+  closed after 30 seconds. Use `IoConfig::set_keepalive_timeout()` or
+  `ConnectAck::idle_timeout()` to limit them
+
 ## [10.0.2] - 2026-11-17
 
 * Decode input received together with a keep-alive or frame-read timer expiry before

@@ -13,7 +13,8 @@ use crate::types::QoS;
 ///   every received packet, a streamed publish is one packet and its payload
 ///   chunks do not restart it. The server sets keep-alive during the handshake,
 ///   see [`v3::ConnectAck::idle_timeout()`] and
-///   [`v5::ConnectAck::keep_alive()`].
+///   [`v5::ConnectAck::keep_alive()`]. A v3 client that disables keep-alive is
+///   limited only by `IoConfig::set_keepalive_timeout()`, if it is set.
 /// * While a packet is partially received and a frame read rate is configured
 ///   with `IoConfig::set_frame_read_rate(timeout, max_timeout, rate)`, the
 ///   frame read rate replaces keep-alive. The peer must send more than `rate`
