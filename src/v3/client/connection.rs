@@ -1,8 +1,8 @@
-#![allow(clippy::let_underscore_future)]
 use std::{fmt, marker::PhantomData, rc::Rc};
 
 use ntex_io::{CloseReason, IoBoxed};
 use ntex_router::{IntoPattern, Router, RouterBuilder};
+use ntex_rt::JoinHandle;
 use ntex_service::pipeline::{Pipeline, PipelineState};
 use ntex_service::{BindCtx, Ctx, IntoService, Service, fn_service};
 use ntex_util::future::Either;
@@ -121,9 +121,7 @@ impl Client {
     pub async fn start_default(self) {
         let sink = MqttSink::new(self.shared.clone());
 
-        if self.keepalive.non_zero() {
-            let _ = ntex_util::spawn(keepalive(sink.clone(), self.keepalive));
-        }
+        let _keepalive = start_keepalive(&sink, self.keepalive);
 
         let dispatcher = Pipeline::new(
             Session::new((), sink.clone(), self.io.shared()),
@@ -159,9 +157,7 @@ impl Client {
     {
         let sink = MqttSink::new(self.shared.clone());
 
-        if self.keepalive.non_zero() {
-            let _ = ntex_util::spawn(keepalive(sink.clone(), self.keepalive));
-        }
+        let _keepalive = start_keepalive(&sink, self.keepalive);
 
         let dispatcher = Pipeline::new(
             Session::new((), sink.clone(), self.io.shared()),
@@ -203,9 +199,7 @@ impl Client {
     {
         let sink = MqttSink::new(self.shared.clone());
 
-        if self.keepalive.non_zero() {
-            let _ = ntex_util::spawn(keepalive(sink.clone(), self.keepalive));
-        }
+        let _keepalive = start_keepalive(&sink, self.keepalive);
 
         let dispatcher = Pipeline::new(
             Session::new((), sink.clone(), self.io.shared()),
@@ -299,9 +293,7 @@ where
     /// message delivered to them.
     pub async fn start_default(self) {
         let sink = MqttSink::new(self.shared.clone());
-        if self.keepalive.non_zero() {
-            let _ = ntex_util::spawn(keepalive(sink.clone(), self.keepalive));
-        }
+        let _keepalive = start_keepalive(&sink, self.keepalive);
 
         let dispatcher = Pipeline::new(
             Session::new((), sink.clone(), self.io.shared()),
@@ -341,9 +333,7 @@ where
     {
         let sink = MqttSink::new(self.shared.clone());
 
-        if self.keepalive.non_zero() {
-            let _ = ntex_util::spawn(keepalive(sink.clone(), self.keepalive));
-        }
+        let _keepalive = start_keepalive(&sink, self.keepalive);
 
         let dispatcher = Pipeline::new(
             Session::new((), sink.clone(), self.io.shared()),
@@ -429,9 +419,14 @@ impl<E: 'static> Service<Session<()>, Publish> for RouteDispatch<E> {
     }
 }
 
-/// Run periodic pings using the interval negotiated in seconds.
-async fn keepalive(sink: MqttSink, timeout: Seconds) {
-    keepalive_interval(sink, Millis::from(timeout)).await;
+/// Start periodic pings, unless keep-alive is disabled.
+///
+/// The task holds the connection state while it sleeps, dropping the handle cancels it.
+#[must_use]
+fn start_keepalive(sink: &MqttSink, timeout: Seconds) -> Option<JoinHandle<()>> {
+    timeout.non_zero().then(|| {
+        ntex_util::spawn(keepalive_interval(sink.clone(), Millis::from(timeout))).cancel_on_drop()
+    })
 }
 
 /// Ping periodically and close on a missing response, timing only after writes unblock.
@@ -741,6 +736,90 @@ mod tests {
         .await
         .unwrap();
         assert!(!sink.is_open());
+    }
+
+    /// STATEMENT: The keep-alive task runs as long as the client and does not hold the connection state after it.
+    ///
+    /// HOW:
+    /// - Start the client in every supported way with a 2 second keep-alive and wait for `PINGREQ`.
+    /// - Close the peer, or drop the running client.
+    /// - Assert the connection state is released well before the next ping is due.
+    #[ntex::test]
+    async fn test_keepalive_task_ends_with_client() {
+        use ntex_util::{future::join_all, time::timeout};
+        use std::pin::Pin;
+
+        fn route(conn: Client) -> ClientRouter<(), ()> {
+            conn.resource("t", async |_: Publish| Ok::<_, ()>(()))
+        }
+
+        type Start = fn(Client) -> Pin<Box<dyn Future<Output = ()>>>;
+
+        let starts: [(&str, Start); 5] = [
+            ("start_default", |conn| Box::pin(conn.start_default())),
+            ("start", |conn| {
+                Box::pin(async {
+                    let _ = conn
+                        .start(fn_service(async |_: ProtocolMessage| {
+                            Err::<ProtocolMessageAck, _>(())
+                        }))
+                        .await;
+                })
+            }),
+            ("start_with_control", |conn| {
+                Box::pin(async {
+                    let control = control::DefaultControlService::<(), codec::Encoded>::default();
+                    let _ = conn
+                        .start_with_control(
+                            fn_service(async |_: ProtocolMessage| Err::<ProtocolMessageAck, _>(())),
+                            control,
+                        )
+                        .await;
+                })
+            }),
+            ("router start_default", |conn| {
+                Box::pin(route(conn).start_default())
+            }),
+            ("router start", |conn| {
+                Box::pin(async {
+                    let _ = route(conn)
+                        .start(fn_service(async |_: ProtocolMessage| {
+                            Err::<ProtocolMessageAck, _>(())
+                        }))
+                        .await;
+                })
+            }),
+        ];
+
+        let mut tests = Vec::new();
+        for (name, start) in starts {
+            for drop_client in [false, true] {
+                tests.push(async move {
+                    let (client, io, shared, sink) = setup();
+                    drop(sink);
+                    let state = Rc::downgrade(&shared);
+                    let conn = Client::new(io.into(), shared, false, Seconds(2), 16, 32 * 1024);
+                    let task = ntex_util::spawn(start(conn));
+
+                    let ping = timeout(Millis(10_000), client.read()).await;
+                    assert_eq!(&ping.expect(name).unwrap()[..], [PINGREQ, 0], "{name}");
+
+                    if drop_client {
+                        task.cancel();
+                    } else {
+                        client.close().await;
+                    }
+                    let released = timeout(Millis(1000), async {
+                        while state.strong_count() != 0 {
+                            sleep(Millis(5)).await;
+                        }
+                    })
+                    .await;
+                    assert!(released.is_ok(), "{name}, drop client: {drop_client}");
+                });
+            }
+        }
+        join_all(tests).await;
     }
 
     /// STATEMENT: A `Stop` handler can wait for a publish handler that reads a streamed payload.

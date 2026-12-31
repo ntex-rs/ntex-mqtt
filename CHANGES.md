@@ -109,6 +109,9 @@
   twice. Previously the v3 client closed the connection and the v5 client answered `0x91`,
   servers did so only while the first copy was being handled [MQTT-4.3.3-2, MQTT-4.3.3-10]
 
+* v3, v5: Client frees the connection state as soon as the connection closes, it was kept
+  until the end of the keep-alive interval
+
 ## [10.0.2] - 2026-11-17
 
 * Decode input received together with a keep-alive or frame-read timer expiry before
