@@ -161,16 +161,19 @@ where
                         redelivered = match inner.inflight.get(&pid).copied() {
                             // a re-delivery keeps the packet id [MQTT-3.3.1-1] and is not
                             // a new message until PUBACK is sent [MQTT-4.3.2-5],
+                            // for QoS 2 irrespective of DUP [MQTT-4.3.3-10],
                             // the ack of the first delivery acks both
-                            Some(InFlight::Publish(qos)) if publish.dup && qos == publish.qos => {
+                            Some(InFlight::Publish(qos))
+                                if qos == publish.qos
+                                    && (publish.dup || qos == QoS::ExactlyOnce) =>
+                            {
                                 log::trace!("Re-delivered publish packet is ignored: {pid:?}");
                                 Some(None)
                             }
-                            // until PUBREL, PUBLISH with the same packet id is acked by PUBREC
-                            // and is not delivered [MQTT-4.3.3-10]
-                            Some(InFlight::Received)
-                                if publish.dup && publish.qos == QoS::ExactlyOnce =>
-                            {
+                            // until PUBREL, any subsequent PUBLISH with the same packet id is
+                            // acked by PUBREC and is not delivered, irrespective of DUP
+                            // [MQTT-4.3.3-10]
+                            Some(InFlight::Received) if publish.qos == QoS::ExactlyOnce => {
                                 log::trace!("Re-delivered publish packet is received: {pid:?}");
                                 Some(Some(Packet::PublishReceived(codec::PublishAck {
                                     packet_id: pid,
@@ -778,8 +781,15 @@ mod tests {
             assert_eq!(res.unwrap(), Some(pubrec(1, Ack::Success)));
 
             // packet id stays in use until PUBREL
-            let res = disp.call(qos_publish(1, QoS::ExactlyOnce, topic)).await;
-            assert_eq!(res.unwrap(), Some(pubrec(1, Ack::PacketIdentifierInUse)));
+            let res = disp.call(qos_publish(1, QoS::AtLeastOnce, topic)).await;
+            assert_eq!(
+                res.unwrap(),
+                Some(Packet::PublishAck(codec::PublishAck {
+                    packet_id: pid(1),
+                    reason_code: Ack::PacketIdentifierInUse,
+                    ..Default::default()
+                }))
+            );
 
             // PUBREL is passed to the control service, PUBCOMP is sent [MQTT-4.3.3-11]
             let res = disp.call(pubrel(1)).await;
@@ -871,9 +881,14 @@ mod tests {
 
     /// Build a duplicate publication with either complete or partially buffered payload.
     fn redelivery(id: u16, qos: QoS, chunked: bool) -> Decoded {
+        resend(id, qos, chunked, true)
+    }
+
+    /// Build a repeated publication with or without the duplicate flag.
+    fn resend(id: u16, qos: QoS, chunked: bool, dup: bool) -> Decoded {
         Decoded::Publish(
             Box::new(codec::Publish {
-                dup: true,
+                dup,
                 qos,
                 packet_id: NonZeroU16::new(id),
                 topic: ByteString::from_static("publish"),
@@ -924,9 +939,10 @@ mod tests {
     ///
     /// HOW:
     /// - Hold a `QoS` 1 handler pending, suppress its matching duplicate, and reject conflicting uses of its identifier.
+    /// - Resend `QoS` 2 with and without the duplicate flag while its handler runs and verify one `PUBREC`.
     /// - Repeat `QoS` 2 before release and verify `PUBREC`, discarded chunks, and unchanged handler counts.
     /// - Release the identifier and verify a retransmission is handled anew.
-    /// - Repeat a `QoS` 2 publication at receive maximum one and confirm it is acknowledged without another handler call.
+    /// - Resend a `QoS` 2 publication at receive maximum one and confirm it is acknowledged without another handler call.
     #[ntex::test]
     async fn test_publish_redelivery() {
         use codec::{PublishAck2Reason as Ack2, PublishAckReason as Ack};
@@ -954,9 +970,19 @@ mod tests {
         assert_eq!(f.await.unwrap(), ack(1, Ack::Success));
         assert_eq!(published.get(), 1);
 
+        // until PUBREC, QoS 2 re-delivery is ignored irrespective of DUP
+        let mut f = Box::pin(disp.call(qos_publish(2, QoS::ExactlyOnce, "publish/slow")));
+        let _ = lazy(|cx| Pin::new(&mut f).poll(cx)).await;
+        for dup in [true, false] {
+            let res = disp.call(resend(2, QoS::ExactlyOnce, true, dup)).await;
+            assert_eq!(res.unwrap(), None);
+            let chunk = Decoded::PayloadChunk(Bytes::from_static(b"def"), true);
+            assert_eq!(disp.call(chunk).await.unwrap(), None);
+        }
+        assert_eq!(f.await.unwrap(), Some(pubrec(2, Ack::Success)));
+        assert_eq!(published.get(), 2);
+
         // re-delivery is acked by PUBREC until PUBREL [MQTT-4.3.3-10]
-        let res = disp.call(qos_publish(2, QoS::ExactlyOnce, "publish")).await;
-        assert_eq!(res.unwrap(), Some(pubrec(2, Ack::Success)));
         let res = disp.call(redelivery(2, QoS::ExactlyOnce, true)).await;
         assert_eq!(res.unwrap(), Some(pubrec(2, Ack::Success)));
         let chunk = Decoded::PayloadChunk(Bytes::from_static(b"de"), false);
@@ -965,8 +991,9 @@ mod tests {
         assert_eq!(disp.call(chunk).await.unwrap(), None);
         let res = disp.call(redelivery(2, QoS::AtLeastOnce, false)).await;
         assert_eq!(res.unwrap(), ack(2, Ack::PacketIdentifierInUse));
+        // a subsequent PUBLISH without DUP as well
         let res = disp.call(qos_publish(2, QoS::ExactlyOnce, "publish")).await;
-        assert_eq!(res.unwrap(), Some(pubrec(2, Ack::PacketIdentifierInUse)));
+        assert_eq!(res.unwrap(), Some(pubrec(2, Ack::Success)));
         assert_eq!(published.get(), 2);
 
         // after PUBCOMP re-delivery is a new message [MQTT-4.3.3-12]
@@ -984,8 +1011,10 @@ mod tests {
         let (_io, _, disp) = qos2_dispatcher(&pubrel_calls, &published, 1);
         let res = disp.call(qos_publish(1, QoS::ExactlyOnce, "publish")).await;
         assert_eq!(res.unwrap(), Some(pubrec(1, Ack::Success)));
-        let res = disp.call(redelivery(1, QoS::ExactlyOnce, false)).await;
-        assert_eq!(res.unwrap(), Some(pubrec(1, Ack::Success)));
+        for dup in [true, false] {
+            let res = disp.call(resend(1, QoS::ExactlyOnce, false, dup)).await;
+            assert_eq!(res.unwrap(), Some(pubrec(1, Ack::Success)));
+        }
         assert_eq!(published.get(), 4);
     }
 

@@ -289,8 +289,12 @@ where
                         redelivered = match inner.inflight.get(&pid).copied() {
                             // a re-delivery keeps the packet id [MQTT-3.3.1-1] and is not
                             // a new message until PUBACK is sent [MQTT-4.3.2-5],
+                            // for QoS 2 irrespective of DUP [MQTT-4.3.3-10],
                             // the ack of the first delivery acks both
-                            Some(InFlight::Publish(qos)) if publish.dup && qos == publish.qos => {
+                            Some(InFlight::Publish(qos))
+                                if qos == publish.qos
+                                    && (publish.dup || qos == QoS::ExactlyOnce) =>
+                            {
                                 log::trace!(
                                     "{}: Re-delivered publish packet is ignored: {pid:?}",
                                     self.tag()
@@ -1511,9 +1515,14 @@ mod tests {
 
     /// Builds a duplicate-marked publish with a complete or partially buffered payload.
     fn redelivery(id: u16, qos: QoS, chunked: bool) -> Decoded {
+        resend(id, qos, chunked, true)
+    }
+
+    /// Builds a repeated publish with or without the duplicate flag.
+    fn resend(id: u16, qos: QoS, chunked: bool, dup: bool) -> Decoded {
         Decoded::Publish(
             Box::new(codec::Publish {
-                dup: true,
+                dup,
                 qos,
                 packet_id: NonZeroU16::new(id),
                 topic: ByteString::from_static("test"),
@@ -1530,6 +1539,7 @@ mod tests {
     ///
     /// HOW:
     /// - Redeliver an in-progress `QoS 1` publish and check it is ignored while conflicting identifiers are rejected.
+    /// - Resend an in-progress `QoS 2` publish with and without the duplicate flag and check it is acknowledged once.
     /// - Redeliver an acknowledged `QoS 2` publish, including streamed chunks, and check repeated `PUBREC` without new delivery.
     /// - Complete its exchange and verify redelivery becomes a new message and unexpected extra chunks fail.
     /// - Repeat with Receive Maximum one and confirm redelivery does not consume another quota slot.
@@ -1556,9 +1566,19 @@ mod tests {
         assert_eq!(f.await.unwrap(), Some(ack(1, false, Ack::Success)));
         assert_eq!(published.get(), 1);
 
+        // until PUBREC, QoS 2 re-delivery is ignored irrespective of DUP
+        let mut f = Box::pin(disp.call(qos_publish(2, QoS::ExactlyOnce, "slow")));
+        let _ = lazy(|cx| Pin::new(&mut f).poll(cx)).await;
+        for dup in [true, false] {
+            let res = disp.call(resend(2, QoS::ExactlyOnce, true, dup)).await;
+            assert_eq!(res.unwrap(), None);
+            let chunk = Decoded::PayloadChunk(Bytes::from_static(b"def"), true);
+            assert_eq!(disp.call(chunk).await.unwrap(), None);
+        }
+        assert_eq!(f.await.unwrap(), Some(ack(2, true, Ack::Success)));
+        assert_eq!(published.get(), 2);
+
         // re-delivery is acked by PUBREC until PUBREL [MQTT-4.3.3-10]
-        let res = disp.call(qos_publish(2, QoS::ExactlyOnce, "test")).await;
-        assert_eq!(res.unwrap(), Some(ack(2, true, Ack::Success)));
         let res = disp.call(redelivery(2, QoS::ExactlyOnce, true)).await;
         assert_eq!(res.unwrap(), Some(ack(2, true, Ack::Success)));
         let chunk = Decoded::PayloadChunk(Bytes::from_static(b"de"), false);

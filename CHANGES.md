@@ -105,6 +105,10 @@
   The service has `IoConfig::set_read_closed_timeout()` (15 seconds by default) to become
   ready, then unread packets are dropped, except for `DISCONNECT` [MQTT-3.14.4-3]
 
+* v3, v5: A `QoS 2` publish sent again without DUP is acked by `PUBREC` and is not delivered
+  twice. Previously the v3 client closed the connection and the v5 client answered `0x91`,
+  servers did so only while the first copy was being handled [MQTT-4.3.3-2, MQTT-4.3.3-10]
+
 ## [10.0.2] - 2026-11-17
 
 * Decode input received together with a keep-alive or frame-read timer expiry before

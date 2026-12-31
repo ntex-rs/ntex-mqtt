@@ -235,8 +235,11 @@ where
                         }
                         // a re-delivery keeps the packet id [MQTT-2.3.1-2], [MQTT-3.3.1-1]
                         // and is not a new publication until the ack is sent [MQTT-4.3.2-2],
+                        // for QoS 2 irrespective of DUP [MQTT-4.3.3-2],
                         // the ack of the first delivery acks both
-                        Some(InFlight::Publish(qos)) if publish.dup && qos == publish.qos => {
+                        Some(InFlight::Publish(qos))
+                            if qos == publish.qos && (publish.dup || qos == QoS::ExactlyOnce) =>
+                        {
                             log::trace!(
                                 "{}: Re-delivered publish packet is ignored: {:?}",
                                 self.tag(),
@@ -921,7 +924,8 @@ mod tests {
     /// STATEMENT: A `QoS 2` publication is delivered once until PUBREL completes its exchange.
     ///
     /// HOW:
-    /// - Send a publication, then resend with and without the duplicate flag; verify repeated PUBREC and one handler call.
+    /// - Resend a publication with and without the duplicate flag while its handler runs; verify one handler call and PUBREC.
+    /// - Resend it again after PUBREC; verify repeated PUBREC without another handler call.
     /// - Send PUBREL for PUBCOMP, reuse the identifier, and verify a second delivery with the connection active.
     #[ntex::test]
     async fn test_redelivered_publish_qos2() {
@@ -929,10 +933,25 @@ mod tests {
         let (_io, shared, disp) = redelivery_dispatcher(&counter);
         let pubrec = Some(Packet::PublishReceived { packet_id: pid(2) });
 
-        let res = disp
-            .call(publish(2, QoS::ExactlyOnce, false, "publish"))
-            .await;
-        assert_eq!(res.unwrap(), pubrec);
+        // until PUBREC, re-delivery is not delivered, irrespective of DUP
+        let mut f = Box::pin(disp.call(publish(2, QoS::ExactlyOnce, false, "publish/slow")));
+        let _ = lazy(|cx| Pin::new(&mut f).poll(cx)).await;
+        for dup in [true, false] {
+            let res = disp
+                .call(publish_chunk(
+                    2,
+                    QoS::ExactlyOnce,
+                    dup,
+                    "publish",
+                    6,
+                    b"abc",
+                ))
+                .await;
+            assert_eq!(res.unwrap(), None);
+            let chunk = Decoded::PayloadChunk(Bytes::from_static(b"def"), true);
+            assert_eq!(disp.call(chunk).await.unwrap(), None);
+        }
+        assert_eq!(f.await.unwrap(), pubrec);
         assert_eq!(counter.get(), 1);
 
         // until PUBREL, re-delivery is acked by PUBREC and is not delivered [MQTT-4.3.3-2]

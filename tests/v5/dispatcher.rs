@@ -247,13 +247,20 @@ fn client_case(case: u8) -> (Vec<Out>, Vec<Packet>) {
                 vec![cl_disconnect(D::ProtocolError)],
             )
         }
-        // a packet id that is in use is rejected for QoS2 as well
+        // a QoS2 publish sent again without DUP is acked once,
+        // a packet id that is in use by a QoS1 publish is rejected
         20 => (
             vec![
                 srv_publish("slow", QoS::ExactlyOnce, Some(1)),
-                srv_publish("a", QoS::ExactlyOnce, Some(1)),
+                srv_publish("slow", QoS::ExactlyOnce, Some(1)),
+                srv_publish("slow", QoS::AtLeastOnce, Some(2)),
+                srv_publish("a", QoS::ExactlyOnce, Some(2)),
             ],
-            vec![cl_rec(1, R::Success), cl_rec(1, R::PacketIdentifierInUse)],
+            vec![
+                cl_rec(1, R::Success),
+                cl_ack(2),
+                cl_rec(2, R::PacketIdentifierInUse),
+            ],
         ),
         // acks for packets that were never sent are protocol errors
         21..=25 => {
@@ -808,16 +815,20 @@ fn server_case(case: u8) -> (bool, Vec<Out>, Vec<Packet>) {
                 vec![cl_ack(1)],
             )
         }
-        // a packet id that is in use is rejected for QoS2 as well
+        // a QoS2 publish sent again without DUP is acked once,
+        // a packet id that is in use by a QoS1 publish is rejected
         22 => (
             false,
             vec![
                 srv_publish("slow", QoS::ExactlyOnce, Some(1)),
-                srv_publish("a", QoS::ExactlyOnce, Some(1)),
+                srv_publish("slow", QoS::ExactlyOnce, Some(1)),
+                srv_publish("slow", QoS::AtLeastOnce, Some(2)),
+                srv_publish("a", QoS::ExactlyOnce, Some(2)),
             ],
             vec![
                 cl_rec(1, codec::PublishAckReason::Success),
-                cl_rec(1, codec::PublishAckReason::PacketIdentifierInUse),
+                cl_ack(2),
+                cl_rec(2, codec::PublishAckReason::PacketIdentifierInUse),
             ],
         ),
         // the session expiry interval must not be set in DISCONNECT if it was
