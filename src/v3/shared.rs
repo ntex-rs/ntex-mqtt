@@ -6,7 +6,9 @@ use ntex_codec::{Decoder, Encoder};
 use ntex_io::{CloseReason, IoRef};
 use ntex_util::{HashMap, channel::pool};
 
-use crate::error::{DecodeError, EncodeError, MqttProtocolError, PayloadError, SendPacketError};
+use crate::error::{
+    DecodeError, EncodeError, MqttProtocolError, PayloadError, SendPacketError, SpecViolation,
+};
 use crate::io::{FrameState, STREAM_TAG};
 use crate::payload::{OutgoingPayload, PayloadSource};
 use crate::send_queue::{self, SendQueue, SendQueueOwner, WaitSendPermit};
@@ -43,8 +45,8 @@ pub(super) enum AckType {
     Receive,
     /// PUBCOMP completing the `QoS 2` release handshake.
     Complete,
-    /// SUBACK carrying subscription results.
-    Subscribe,
+    /// SUBACK carrying a result for each of this number of topic filters.
+    Subscribe(u32),
     /// UNSUBACK completing an unsubscribe operation.
     Unsubscribe,
 }
@@ -536,7 +538,8 @@ impl MqttShared {
         })
     }
 
-    /// Matches an ack to its flow, enforces PUBACK order, and advances or completes it.
+    /// Matches an ack to its flow, enforces PUBACK order and the number of SUBACK return
+    /// codes, and advances or completes the flow.
     ///
     /// Successful PUBREC keeps the flow in flight until PUBCOMP and automatically sends
     /// PUBREL if its caller has gone away; completion returns send credit.
@@ -567,6 +570,12 @@ impl MqttShared {
                 pkt.packet_type(),
                 tp.expected_str(),
             ))
+        } else if let (Ack::Subscribe { status, .. }, AckType::Subscribe(filters)) = (&pkt, tp)
+            && status.len() != filters as usize
+        {
+            let err = SpecViolation::Suback_3_8_4_6;
+            log::trace!("MQTT protocol error, {err}, packet id: {idx}");
+            Err(MqttProtocolError::spec(err))
         } else if matches!(pkt, Ack::Receive(_)) {
             // get publish ack channel
             log::trace!("Ack packet with id: {idx}");
@@ -906,7 +915,7 @@ impl Ack {
             (Ack::Publish(_), AckType::Publish)
             | (Ack::Receive(_), AckType::Receive)
             | (Ack::Complete(_), AckType::Complete)
-            | (Ack::Subscribe { .. }, AckType::Subscribe)
+            | (Ack::Subscribe { .. }, AckType::Subscribe(_))
             | (Ack::Unsubscribe(_), AckType::Unsubscribe) => true,
             (_, _) => false,
         }
@@ -920,7 +929,7 @@ impl AckType {
             AckType::Publish => "Expected PUBACK packet",
             AckType::Receive => "Expected PUBREC packet",
             AckType::Complete => "Expected PUBCOMP packet",
-            AckType::Subscribe => "Expected SUBACK packet",
+            AckType::Subscribe(_) => "Expected SUBACK packet",
             AckType::Unsubscribe => "Expected UNSUBACK packet",
         }
     }

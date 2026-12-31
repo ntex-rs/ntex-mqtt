@@ -86,7 +86,8 @@ impl<St> Connect<St> {
     /// Accept the handshake and create a session containing `st`.
     ///
     /// `session_present` reports whether an existing session is being resumed; the
-    /// application is responsible for maintaining that session state. The server sends
+    /// application is responsible for maintaining that session state. It must be `false`
+    /// if the client requested a clean session [MQTT-3.2.2-1]. The server sends
     /// CONNACK after the handshake service returns the acknowledgment.
     pub fn ack<AppSt>(self, st: AppSt, session_present: bool) -> ConnectAck<AppSt> {
         self.ack_and_session(st, session_present).0

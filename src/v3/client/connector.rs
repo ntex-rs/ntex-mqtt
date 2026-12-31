@@ -9,6 +9,7 @@ use ntex_util::time::{Seconds, timeout_checked};
 
 use super::{Connect, connection::Client, error::MqttClientError, error::MqttProtocolError};
 use crate::MqttServiceConfig;
+use crate::error::SpecViolation;
 use crate::v3::codec::{self, Decoded, Encoded};
 use crate::v3::shared::{MqttShared, MqttSinkPool};
 
@@ -131,6 +132,7 @@ where
         io_ref.set(Some(io.get_ref()));
         let pool = self.pool.clone();
         let keepalive_timeout = pkt.keep_alive;
+        let clean_session = pkt.clean_session;
         let codec = codec::Codec::from_config(&cfg);
 
         io.encode(Encoded::Packet(pkt.into()), &codec)
@@ -155,6 +157,14 @@ where
                     pkt.return_code
                 );
                 if pkt.return_code == codec::ConnectAckReason::ConnectionAccepted {
+                    // Session Present must be 0 for a clean session (MQTT 3.1.1, 3.2.2.2)
+                    if clean_session && pkt.session_present {
+                        return Err(MqttClientError::from(MqttProtocolError::spec(
+                            SpecViolation::Connack_3_2_2_4,
+                        ))
+                        .into());
+                    }
+
                     shared.set_cap(cfg.max_send() as usize);
                     Ok(Client::new(
                         io,
@@ -263,6 +273,38 @@ mod tests {
         assert_eq!(packet.client_id, "unit");
         connector.shutdown().await;
         assert_eq!(shutdowns.get(), 1);
+    }
+
+    /// STATEMENT: The client rejects a `CONNACK` that reports an existing session for a clean session.
+    ///
+    /// HOW:
+    /// - Connect with and without a clean session, using preloaded accepted acknowledgments.
+    /// - Assert only Session Present with a clean session fails, with the specification violation and a closed transport.
+    /// - Assert the other handshakes connect and report the session flag from `CONNACK`.
+    #[ntex::test]
+    async fn test_session_present_for_clean_session() {
+        for (clean_session, session_present) in
+            [(false, false), (false, true), (true, false), (true, true)]
+        {
+            let (peer, _shutdowns, connector) = setup();
+            peer.write([0x20, 0x02, u8::from(session_present), 0x00]);
+            let req = Connect::new("broker")
+                .client_id("unit")
+                .packet(|pkt| pkt.clean_session = clean_session);
+            let res = timeout(Millis(2000), connector.call(req)).await.unwrap();
+
+            if clean_session && session_present {
+                let err = res.map(|_| ()).unwrap_err();
+                assert!(
+                    matches!(&*err, MqttClientError::Protocol(e)
+                        if *e == MqttProtocolError::spec(SpecViolation::Connack_3_2_2_4)),
+                    "{err:?}"
+                );
+                timeout(Millis(2000), peer.closed()).await.unwrap();
+            } else {
+                assert_eq!(res.unwrap().session_present(), session_present);
+            }
+        }
     }
 
     /// STATEMENT: The client connector reports refusal and wrong-first-packet handshake errors distinctly.

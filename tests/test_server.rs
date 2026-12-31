@@ -2739,7 +2739,8 @@ async fn test_max_send_zero() {
 ///
 /// HOW:
 /// - Set client credentials, keep-alive, clean session, will, and packet overrides; mutate the username in the server connect handler.
-/// - Assert the received packet fields, debug metadata, and the client session-present flag.
+/// - Assert the received packet fields and debug metadata.
+/// - Report an existing session only without a clean session, and assert the client flag with and without one.
 /// - Apply a 64-byte packet limit and verify a small publish succeeds while a larger one fails as disconnected.
 #[ntex::test]
 async fn test_connect_builder_and_ack() -> std::io::Result<()> {
@@ -2757,8 +2758,9 @@ async fn test_connect_builder_and_ack() -> std::io::Result<()> {
                 msg.packet_mut().username = Some(ByteString::from_static("checked"));
                 *received.lock().unwrap() = Some(msg.packet().clone());
 
+                let session_present = !msg.packet().clean_session;
                 let ack = msg
-                    .ack(St, true)
+                    .ack(St, session_present)
                     .max_send(Some(0))
                     .max_send(Some(8))
                     .max_packet_size(NonZeroU32::new(64).unwrap())
@@ -2788,7 +2790,7 @@ async fn test_connect_builder_and_ack() -> std::io::Result<()> {
     .await
     .unwrap();
 
-    assert!(client.session_present());
+    assert!(!client.session_present());
     assert!(format!("{client:?}").contains("v3::Client"));
 
     assert_eq!(
@@ -2815,6 +2817,12 @@ async fn test_connect_builder_and_ack() -> std::io::Result<()> {
         .send_at_least_once(Bytes::from(vec![b'*'; 128]))
         .await;
     assert_eq!(res, Err(v3::error::SendPacketError::Disconnected));
+
+    // existing session is reported to the client
+    let client = try_connect_client(client::Connect::new(srv.addr()).client_id("packet-id"))
+        .await
+        .unwrap();
+    assert!(client.session_present());
 
     Ok(())
 }

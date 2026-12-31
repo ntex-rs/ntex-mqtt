@@ -660,7 +660,10 @@ impl SubscribeBuilder {
     /// Sends the subscription packet and waits for its acknowledgement.
     ///
     /// Waits for the configured in-flight credit and writable connection state;
-    /// the request consumes credit until its acknowledgement arrives.
+    /// the request consumes credit until its acknowledgement arrives. The result
+    /// contains a return code for each topic filter, in the same order; inspect them
+    /// for individual failures. An acknowledgement with a different number of codes
+    /// closes the connection.
     ///
     /// Only a client may send this packet; a server sink returns
     /// [`SendPacketError::NotAllowed`]. A closed connection cancels the wait with
@@ -683,7 +686,7 @@ impl SubscribeBuilder {
 
             let rx = self.shared.send_with_response(
                 idx,
-                AckType::Subscribe,
+                AckType::Subscribe(self.topic_filters.len() as u32),
                 codec::Packet::Subscribe {
                     packet_id: idx,
                     topic_filters: self.topic_filters,
@@ -995,6 +998,45 @@ mod tests {
         assert_eq!(res, Poll::Ready(Err(SendPacketError::NotAllowed)));
         assert!(sink.is_open());
         assert!(client.read_any().is_empty());
+    }
+
+    /// STATEMENT: `SUBACK` must contain one return code for each requested topic filter.
+    ///
+    /// HOW:
+    /// - Subscribe to two filters and acknowledge the request with zero to three return codes.
+    /// - Assert two codes complete the send and leave the sink open.
+    /// - Otherwise assert the specification violation, a closed sink, and a disconnected send.
+    #[ntex::test]
+    async fn test_suback_return_code_count() {
+        use crate::error::{MqttProtocolError, SpecViolation};
+
+        for cnt in 0..=3 {
+            let (_client, _io, shared, sink) = setup(16);
+            let mut f = pin!(
+                sink.subscribe()
+                    .topic_filter("a".into(), QoS::AtMostOnce)
+                    .topic_filter("b".into(), QoS::AtMostOnce)
+                    .send()
+            );
+            assert!(is_pending(&mut f).await);
+            let status = vec![codec::SubscribeReturnCode::Success(QoS::AtMostOnce); cnt];
+            let res = shared.pkt_ack(Ack::Subscribe {
+                packet_id: id(1),
+                status: status.clone(),
+            });
+            if cnt == 2 {
+                assert_eq!(res, Ok(()));
+                assert_eq!(f.await, Ok(status));
+                assert!(sink.is_open());
+            } else {
+                assert_eq!(
+                    res,
+                    Err(MqttProtocolError::spec(SpecViolation::Suback_3_8_4_6))
+                );
+                assert_eq!(f.await, Err(SendPacketError::Disconnected));
+                assert!(!sink.is_open());
+            }
+        }
     }
 
     /// STATEMENT: Acknowledgements must match the current phase of each in-flight packet.
