@@ -94,6 +94,9 @@
   message waits for other handlers longer than the io shutdown timeout, they are cancelled.
   Packets after `DISCONNECT` are ignored [MQTT-3.14.4-1]
 
+* v3, v5: Limit memory used by responses that wait for an outgoing streamed publish to
+  complete. Reading pauses once they reach `IoConfig::set_write_backpressure()`
+
 ## [10.0.2] - 2026-11-17
 
 * Decode input received together with a keep-alive or frame-read timer expiry before

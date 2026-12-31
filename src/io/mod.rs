@@ -87,6 +87,15 @@ pub trait FrameState: Decoder + Encoder {
     fn is_last_taken(&self) -> bool {
         true
     }
+
+    /// Returns `true` if too much output waits until an outgoing packet, written
+    /// in parts, is complete, such as responses during a streamed publish.
+    ///
+    /// The dispatcher does not read new packets meanwhile, it must be notified
+    /// once the output is written.
+    fn is_output_full(&self) -> bool {
+        false
+    }
 }
 
 impl<T: FrameState> FrameState for Rc<T> {
@@ -111,6 +120,11 @@ impl<T: FrameState> FrameState for Rc<T> {
     #[inline]
     fn is_last_taken(&self) -> bool {
         (**self).is_last_taken()
+    }
+
+    #[inline]
+    fn is_output_full(&self) -> bool {
+        (**self).is_output_full()
     }
 }
 
@@ -811,14 +825,17 @@ where
         }
 
         // check readiness, pause reading while the service or the control
-        // service is not ready, or the response queue is full. The rest of
-        // a partially read frame is read while the queue is full, such as
-        // the payload of a streaming publish that its handler waits for
+        // service is not ready, or the response queue or deferred output is
+        // full. The rest of a partially read frame is read while they are
+        // full, such as the payload of a streaming publish that its handler
+        // waits for
         let partial = match self.held {
             Some(ref held) => held.partial,
             None => self.codec.is_partial(),
         };
-        let ready = if !partial && self.state.is_full(self.state.queue.borrow().len()) {
+        let ready = if !partial
+            && (self.codec.is_output_full() || self.state.is_full(self.state.queue.borrow().len()))
+        {
             Poll::Pending
         } else {
             match self.service.poll_ready(cx) {

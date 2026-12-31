@@ -24,9 +24,9 @@ use crate::types::QoS;
 ///   packet.
 ///
 /// No read timer runs while reading is paused, because the service is not
-/// ready or the response queue is full (see [`set_max_queue`]). The frame read
-/// budget restarts when reading resumes. During write backpressure only the
-/// write timeout (`IoConfig::set_write_timeout()`) applies.
+/// ready, or too many responses are pending (see [read pause](#read-pause)). The
+/// frame read budget restarts when reading resumes. During write backpressure
+/// only the write timeout (`IoConfig::set_write_timeout()`) applies.
 /// Read and write timeouts are suspended while the io filter chain is paused
 /// (`IoRef::is_filter_paused()`), since that pause is not caused by the peer.
 ///
@@ -37,6 +37,8 @@ use crate::types::QoS;
 /// * the response queue is full, see [`set_max_queue`],
 /// * the total size of in-flight publishes reaches [`set_max_receive_size`],
 /// * the unread part of a streamed payload reaches [`set_max_payload_buffer_size`],
+/// * the responses waiting for an outgoing streamed publish to complete reach
+///   `IoConfig::set_write_backpressure()`,
 /// * the publish or control service is not ready.
 ///
 /// Successful service readiness is cached across packets and calls. Custom
@@ -62,6 +64,11 @@ use crate::types::QoS;
 /// connection can stay open as long as the handler runs. Do not await acks from
 /// the same peer in handlers that can be paused, spawn the send or use
 /// `send_at_least_once_no_block()` instead.
+///
+/// The same applies to an outgoing streamed publish. Other packets cannot be
+/// written until its payload is complete, reading pauses if too many responses
+/// wait for that. Do not wait for packets from the same peer to produce the
+/// payload, and limit the time it takes.
 ///
 /// If the connection closes during the pause, the service has the io shutdown
 /// timeout (`IoConfig::set_shutdown_timeout()`) to become ready for each packet
