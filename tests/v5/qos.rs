@@ -54,7 +54,7 @@ async fn test_qos2() -> std::io::Result<()> {
                 properties: Default::default(),
                 reason_string: None,
             }),
-            4
+            2
         )
     );
 
@@ -79,7 +79,7 @@ async fn test_qos2() -> std::io::Result<()> {
                 properties: Default::default(),
                 reason_string: None,
             }),
-            4
+            2
         )
     );
 
@@ -332,7 +332,7 @@ async fn test_qos2_redelivery() -> std::io::Result<()> {
             packet_id: id,
             ..Default::default()
         }),
-        4,
+        2,
     );
 
     // re-delivery is acked by PUBREC and is not delivered [MQTT-4.3.3-10]
@@ -364,7 +364,7 @@ async fn test_qos2_redelivery() -> std::io::Result<()> {
                 packet_id: id,
                 ..Default::default()
             }),
-            4
+            2
         )
     );
     assert_eq!(*published.lock().unwrap(), 1);

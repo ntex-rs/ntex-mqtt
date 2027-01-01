@@ -970,7 +970,7 @@ mod tests {
         codec.decode(&mut buf).unwrap().unwrap();
 
         // [MQTT-3.1.2-29] no reason string or user properties
-        assert_eq!(&encode(&codec, ack())[..], b"\x40\x04\x00\x01\x00\x00");
+        assert_eq!(&encode(&codec, ack())[..], b"\x40\x02\x00\x01");
         assert!(encode(&Codec::new(), ack()).len() > 6);
     }
 

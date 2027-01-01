@@ -145,6 +145,9 @@
 * Deprecate `MqttServiceConfig::set_max_send_size()`, it has no effect. Use
   `IoConfig::set_write_backpressure()`
 
+* v5: Successful `PUBACK`, `PUBREC`, `PUBREL` and `PUBCOMP` without properties are encoded in
+  4 bytes instead of 6, the reason code and property length are omitted
+
 ## [10.0.2] - 2026-11-17
 
 * Decode input received together with a keep-alive or frame-read timer expiry before
