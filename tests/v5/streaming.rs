@@ -4,11 +4,11 @@ use super::*;
 /// publishes and rejecting a wildcard topic.
 ///
 /// HOW:
-/// - Set a four-byte minimum chunk size and send split payloads of ten, five, and two bytes
-///   plus a normal three-byte publish.
+/// - Set a four-byte minimum chunk size and send payloads of ten and five bytes in two chunks,
+///   a streamed two-byte payload in one chunk, and a normal three-byte publish.
 /// - Assert successful sends and compare the exact received chunks, including the coalesced
 ///   five-byte payload.
-/// - Attempt a streamed publish to `#` and assert an error.
+/// - Attempt a streamed publish to `#` and assert an encoding error that keeps the sink open.
 #[ntex::test]
 async fn test_simple_streaming() -> std::io::Result<()> {
     let chunks = Arc::new(Mutex::new(Vec::new()));
@@ -80,11 +80,17 @@ async fn test_simple_streaming() -> std::io::Result<()> {
         .await;
     assert!(res.is_ok());
 
-    let (fut, _) = sink
+    let (fut, payload) = sink
         .publish(ByteString::from_static("#"))
         .stream_at_least_once(12);
-    let res = fut.await;
-    assert!(res.is_err());
+    assert_eq!(
+        fut.await,
+        Err(error::SendPacketError::Encode(
+            error::EncodeError::MalformedPacket
+        ))
+    );
+    drop(payload);
+    assert!(sink.is_open());
 
     sink.close();
 

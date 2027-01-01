@@ -281,6 +281,7 @@ mod tests {
         svc.call(Control::<bool>::wr(false)).await.unwrap();
         assert_eq!(sink.credit(), 0);
         assert!(lazy(|cx| rx.as_mut().poll(cx).is_pending()).await);
+        assert!(lazy(|cx| rx2.as_mut().poll(cx).is_pending()).await);
 
         // the write buffer drains
         client.remote_buffer_cap(1024 * 1024);

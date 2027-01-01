@@ -5,7 +5,7 @@ use std::num::{NonZeroU16, NonZeroU32};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed};
 use std::sync::{Arc, Mutex};
 use std::{cell::Cell, cell::RefCell, rc::Rc};
-use std::{convert::Infallible, future::Future, pin::Pin, time::Duration};
+use std::{convert::Infallible, future::Future, time::Duration};
 
 use ntex::io::{CloseReason, Framed, IoConfig, testing::IoTest};
 use ntex::service::pipeline::Pipeline;
@@ -16,8 +16,8 @@ use ntex::{codec::Encoder, rt, server};
 
 use ntex_mqtt::v5::codec::{self, Decoded, Encoded, Packet};
 use ntex_mqtt::v5::{
-    Connect, ConnectAck, MqttServer, ProtocolMessage, Publish, PublishAck, QoS, Router, Session,
-    client, error,
+    Connect, ConnectAck, MqttServer, MqttSink, ProtocolMessage, Publish, PublishAck, QoS, Router,
+    Session, client, error,
 };
 use ntex_mqtt::{Control, MqttServiceConfig, Reason};
 

@@ -621,16 +621,22 @@ mod tests {
     /// STATEMENT: Packets with fixed or flag-selected bodies reject trailing bytes.
     ///
     /// HOW:
-    /// - Append an extra byte to CONNECT, CONNACK, PINGREQ, PINGRESP, and DISCONNECT bodies.
+    /// - Append an extra byte to CONNECT, CONNACK, PINGREQ, PINGRESP, and DISCONNECT bodies,
+    ///   and to every acknowledgment that carries only a packet identifier.
     /// - Assert every packet decoder returns `DecodeError::InvalidLength`.
     #[test]
     fn test_decode_trailing_bytes() {
-        let cases: [(u8, &[u8]); 5] = [
+        let cases: [(u8, &[u8]); 10] = [
             (
                 packet_type::CONNECT,
                 b"\x00\x04MQTT\x04\x02\x00\x3C\x00\x0512345\x00",
             ),
             (packet_type::CONNACK, b"\x00\x00\x00"),
+            (packet_type::PUBACK, b"\x12\x34\x00"),
+            (packet_type::PUBREC, b"\x12\x34\x00"),
+            (packet_type::PUBREL, b"\x12\x34\x00"),
+            (packet_type::PUBCOMP, b"\x12\x34\x00"),
+            (packet_type::UNSUBACK, b"\x12\x34\x00"),
             (packet_type::PINGREQ, b"\x00"),
             (packet_type::PINGRESP, b"\x00"),
             (packet_type::DISCONNECT, b"\x00"),

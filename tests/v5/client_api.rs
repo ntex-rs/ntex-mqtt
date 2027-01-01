@@ -62,7 +62,7 @@ async fn test_client_connect_packet() {
             .client_id("c1")
             .clean_start()
             .keep_alive(Seconds(10))
-            .last_will(will)
+            .last_will(will.clone())
             .auth(ByteString::from_static("m"), Bytes::from_static(b"d"))
             .username(ByteString::from_static("user"))
             .password(Bytes::from_static(b"pass"))
@@ -93,9 +93,7 @@ async fn test_client_connect_packet() {
     assert_eq!(pkt.client_id, "c1");
     assert!(pkt.clean_start);
     assert_eq!(pkt.keep_alive, 10);
-    let will = pkt.last_will.as_ref().unwrap();
-    assert_eq!(will.topic, "will/topic");
-    assert_eq!(will.message, Bytes::from_static(b"bye"));
+    assert_eq!(pkt.last_will, Some(will));
     assert_eq!(pkt.auth_method.as_deref(), Some("m"));
     assert_eq!(pkt.auth_data, Some(Bytes::from_static(b"d")));
     assert_eq!(pkt.username.as_deref(), Some("user"));
@@ -160,7 +158,8 @@ fn bad_handshake_server(kind: u8) -> server::TestServer {
 /// appropriate client errors.
 ///
 /// HOW:
-/// - Connect through a custom underlying connector and assert that its sink is open.
+/// - Connect through a custom underlying connector that counts its calls; assert one call and
+///   an open client sink.
 /// - Use raw servers that close early or send a ping response or publish instead of a
 ///   connection acknowledgment.
 /// - Assert a disconnected error for early closure and protocol errors for unexpected packets.
@@ -171,12 +170,22 @@ async fn test_client_connector() {
     });
 
     // custom underlying connector
-    let connector = client::MqttConnector::new().connector(ntex::connect::Connector::default());
+    let calls = Rc::new(Cell::new(0));
+    let calls2 = calls.clone();
+    let connector = client::MqttConnector::new().connector(fn_service(
+        async move |msg: ntex::connect::Connect<SocketAddr>| {
+            calls2.set(calls2.get() + 1);
+            Pipeline::new(SharedCfg::default(), ntex::connect::Connector::default())
+                .call(msg)
+                .await
+        },
+    ));
     assert!(format!("{connector:?}").contains("MqttConnector"));
     let client = Pipeline::new(SharedCfg::default(), connector)
         .call(client::Connect::new(srv.addr()).client_id("user"))
         .await
         .unwrap();
+    assert_eq!(calls.get(), 1);
     assert!(client.sink().is_open());
 
     // handshake failures
@@ -397,8 +406,9 @@ async fn test_client_router() {
 /// HOW:
 /// - Mutate a routed publish packet and check the recorded topic and retain flag together with
 ///   its successful QoS 1 acknowledgment.
-/// - Trigger a routed QoS 0 message and assert no acknowledgment, then trigger an unmatched
-///   message and wait for closure.
+/// - Trigger a routed QoS 0 message and assert no acknowledgment.
+/// - Trigger an unmatched message, wait for closure, and assert that the message was neither
+///   routed nor acknowledged.
 #[ntex::test]
 async fn test_client_router_default() {
     let (srv, acks) = echo_publisher();
@@ -443,12 +453,18 @@ async fn test_client_router_default() {
 
     // a routed QoS0 publish is not acked
     trigger(&sink, "topic/zero", QoS::AtMostOnce, false).await;
-    wait_until(|| routed.borrow().len() == 2).await;
+    wait_until(|| routed.borrow().len() == 2 && acks.lock().unwrap().len() == 2).await;
     assert!(acks.lock().unwrap()[1].as_ref().unwrap().is_none());
 
     // default protocol service closes the connection on unrouted publish
     trigger(&sink, "other", QoS::AtLeastOnce, false).await;
     wait_until(|| !sink.is_open()).await;
+    wait_until(|| acks.lock().unwrap().len() == 3).await;
+    assert_eq!(
+        acks.lock().unwrap()[2],
+        Err(error::SendPacketError::Disconnected)
+    );
+    assert_eq!(routed.borrow().len(), 2);
 }
 
 /// STATEMENT: Client publish acknowledgment methods honor QoS and reason codes, while generic
@@ -823,15 +839,16 @@ async fn keepalive_client(srv: &server::TestServer) -> client::Client {
     .unwrap()
 }
 
-/// STATEMENT: Client keep-alive pings repeat while answered, time out when unanswered, and
-/// stop after closure.
+/// STATEMENT: Client keep-alive pings repeat while answered and time out when unanswered, and
+/// closing the sink stops the client without waiting for the keep-alive interval.
 ///
 /// HOW:
 /// - Run one-second keep-alive clients against packet-recording servers that either answer or
 ///   ignore ping requests.
 /// - Assert repeated pings and an open sink for the answering server, and a timeout disconnect
 ///   for the silent server.
-/// - Close another client immediately and assert no ping is sent after the keep-alive interval.
+/// - Close another running client and assert that it completes within the keep-alive interval
+///   and the server receives only the disconnect.
 #[ntex::test]
 async fn test_client_keepalive() {
     // PINGREQ is sent periodically while the server answers
@@ -873,17 +890,25 @@ async fn test_client_keepalive() {
         );
     };
 
-    // the keep-alive task stops with the connection
+    // the client does not wait for the keep-alive interval
     let closed = async {
         let (srv, log) = ping_server(true);
         let client = keepalive_client(&srv).await;
         let sink = client.sink();
-        ntex::rt::spawn(client.start_default());
-        sink.close();
+        let close = async {
+            sleep(Millis(50)).await;
+            assert!(sink.is_open());
+            sink.close();
+        };
+        timeout(Millis(500), join(client.start_default(), close))
+            .await
+            .expect("client is not stopped");
 
-        wait_until(move || !sink.is_open()).await;
-        sleep(Millis(1250)).await;
-        assert!(!log.lock().unwrap().contains(&Packet::PingRequest));
+        wait_until(|| !log.lock().unwrap().is_empty()).await;
+        assert_eq!(
+            *log.lock().unwrap(),
+            [Packet::from(codec::Disconnect::default())]
+        );
     };
 
     join(alive, join(timed_out, closed)).await;

@@ -1429,36 +1429,40 @@ mod tests {
     /// STATEMENT: Responses from concurrently pending ordered requests are emitted in request order.
     ///
     /// HOW:
-    /// - Send three echo requests whose handlers await a shared condition.
-    /// - Open the condition, verify `testtesttest` is received, then close the peer and verify server teardown.
+    /// - Send three different requests, each echo handler waits for its own gate.
+    /// - Complete the third and the second handler and verify that nothing is sent.
+    /// - Complete the first one, verify the responses arrive in request order, then close the peer
+    ///   and verify server teardown.
     #[ntex::test]
     async fn test_ordering() {
         let (client, server) = create();
-        client.write("test");
-
-        let condition = Condition::new();
-        let waiter = condition.wait();
+        let gates = Rc::new([Condition::new(), Condition::new(), Condition::new()]);
+        let gates2 = gates.clone();
 
         let (disp, _) = Dispatcher::new_debug(
             server,
             BytesCodec,
             fn_service(async move |msg: Bytes| {
-                waiter.clone().await;
+                gates2[usize::from(msg[0] - b'1')].wait().await;
                 Ok::<_, DispatcherError<()>>(Some(msg))
             }),
             fn_service(async move |_: Control<()>| Ok::<_, ()>(None)),
         );
         ntex_util::spawn(disp);
-        sleep(Millis(50)).await;
 
-        client.write("test");
+        for msg in ["1-first", "2-second", "3-third"] {
+            client.write(msg);
+            sleep(Millis(50)).await;
+        }
+        gates[2].notify(());
         sleep(Millis(50)).await;
-        client.write("test");
+        gates[1].notify(());
         sleep(Millis(50)).await;
-        condition.notify(());
+        assert!(client.read_any().is_empty());
 
-        let buf = client.read().await.unwrap();
-        assert_eq!(buf, Bytes::from_static(b"testtesttest"));
+        gates[0].notify(());
+        let expected = b"1-first2-second3-third";
+        assert_eq!(read_exact(&client, expected.len()).await, &expected[..]);
 
         client.close().await;
         assert!(client.is_server_dropped());
@@ -2079,36 +2083,32 @@ mod tests {
     /// STATEMENT: Peer closure wakes shutdown while a later response handler remains pending.
     ///
     /// HOW:
-    /// - Echo a first request immediately, delay the second handler, and verify only `msg1` is received.
-    /// - Close the peer and await the dispatcher completion notification.
+    /// - Echo a first request immediately, never complete the second handler, and verify only
+    ///   `msg1` is received.
+    /// - Close the peer and verify the dispatcher completes within two seconds.
     #[ntex::test]
     async fn test_shutdown_dispatcher_waker() {
         let (client, server) = Io::create();
         let server = nio::Io::new(server, SharedCfg::new("DBG"));
         client.remote_buffer_cap(1024);
 
-        let flag = Rc::new(Cell::new(true));
-        let flag2 = flag.clone();
+        let calls = Rc::new(Cell::new(0));
+        let calls2 = calls.clone();
         let _server_ref = server.get_ref();
 
         let (disp, _io) = Dispatcher::new_debug(
             server,
             BytesCodec,
             fn_service(async move |item: Bytes| {
-                let first = flag2.get();
-                flag2.set(false);
-                if !first {
-                    sleep(Millis(500)).await;
+                calls2.set(calls2.get() + 1);
+                if calls2.get() > 1 {
+                    std::future::pending::<()>().await;
                 }
                 Ok(Some(item))
             }),
             fn_service(async move |_: Control<()>| Ok::<_, ()>(None)),
         );
-        let (tx, rx) = ntex_util::channel::oneshot::channel();
-        ntex_util::spawn(async move {
-            let _ = disp.await;
-            let _ = tx.send(());
-        });
+        let done = spawn_disp(disp);
 
         // send first message
         client.write(b"msg1");
@@ -2121,10 +2121,12 @@ mod tests {
         sleep(Millis(150)).await;
         let buf = client.read().await.unwrap();
         assert_eq!(buf, Bytes::from_static(b"msg1"));
+        assert_eq!(calls.get(), 2);
+        assert!(!done.get());
 
         // close read side
         client.close().await;
-        let _ = rx.recv().await;
+        assert_stops("second call is pending", &done).await;
     }
 
     /// STATEMENT: Complete frames received before the keep-alive deadline keep the connection active.
@@ -2283,6 +2285,8 @@ mod tests {
     /// - Configure keep-alive and a frame-read rate, write half of a frame and signal the
     ///   dispatcher timeout in the same task turn.
     /// - Verify the connection stays active, then send the rest and verify the frame is echoed.
+    /// - Repeat with a one-second read period, do not send the rest and verify that the connection
+    ///   stops with `ReadTimeout` before the keep-alive timeout.
     #[ntex::test]
     async fn test_keepalive_expiry_with_partial_frame() {
         let (client, state, errs) = timeout_dispatcher(
@@ -2303,6 +2307,21 @@ mod tests {
         assert_eq!(&buf[..32], &[b'a'; 32][..]);
         assert_eq!(&buf[32..], &[b'b'; 32][..]);
         assert!(errs.borrow().is_empty());
+
+        let (client, state, errs) = timeout_dispatcher(
+            IoConfig::new()
+                .set_keepalive_timeout(Seconds(5))
+                .set_frame_read_rate(Seconds(1), Seconds::ZERO, 32),
+        );
+        sleep(Millis(50)).await;
+
+        client.write(Bytes::from(vec![b'a'; 32]));
+        state.notify_timeout();
+        sleep(Millis(50)).await;
+        assert!(state.is_active());
+        sleep(Millis(1000)).await;
+        assert!(wait_until(|| !state.is_active()).await);
+        assert_eq!(&errs.borrow()[..], &[MqttProtocolError::ReadTimeout]);
     }
 
     /// Decodes one byte per item, `p` and `P` are followed by more parts of a
@@ -2547,7 +2566,8 @@ mod tests {
     ///
     /// HOW:
     /// - Configure one-second rate periods and a two-second budget, then send `ppp` chunks every 400 milliseconds.
-    /// - Verify the connection initially remains active but eventually stops with exactly `MqttProtocolError::ReadTimeout`.
+    /// - Verify the connection outlives the first period and stops after the second one with
+    ///   exactly `MqttProtocolError::ReadTimeout`.
     #[ntex::test]
     async fn test_read_rate_partial_items() {
         let (client, state, errs) = chunk_dispatcher(
@@ -2556,6 +2576,7 @@ mod tests {
                 .set_frame_read_rate(Seconds(1), Seconds(2), 2),
         );
 
+        let start = std::time::Instant::now();
         for _ in 0..2 {
             client.write("ppp");
             sleep(Millis(400)).await;
@@ -2564,6 +2585,10 @@ mod tests {
 
         // the frame read rate is satisfied until the max timeout
         assert!(write_until_stopped(&client, &state, "ppp", Millis(400)).await);
+        let elapsed = start.elapsed();
+        // the first period ends after 1 second, the second one after 2
+        assert!(elapsed > Duration::from_millis(1500), "{elapsed:?}");
+        assert!(elapsed < Duration::from_millis(3500), "{elapsed:?}");
         assert!(matches!(
             &errs.borrow()[..],
             [MqttProtocolError::ReadTimeout]
@@ -2596,7 +2621,8 @@ mod tests {
     ///
     /// HOW:
     /// - Use a 64-byte decoder with one-second rate periods and a two-second budget, sending three bytes every 400 milliseconds.
-    /// - Verify the connection initially remains active, then stops with `MqttProtocolError::ReadTimeout` despite sufficient byte progress.
+    /// - Verify the connection outlives the first period and stops after the second one with
+    ///   exactly `MqttProtocolError::ReadTimeout`.
     #[ntex::test]
     async fn test_read_rate_max_timeout() {
         let (client, state, errs) = timeout_dispatcher(
@@ -2605,6 +2631,7 @@ mod tests {
                 .set_frame_read_rate(Seconds(1), Seconds(2), 2),
         );
 
+        let start = std::time::Instant::now();
         for _ in 0..2 {
             client.write("123");
             sleep(Millis(400)).await;
@@ -2613,6 +2640,10 @@ mod tests {
 
         // the frame read rate is satisfied until the max timeout
         assert!(write_until_stopped(&client, &state, "123", Millis(400)).await);
+        let elapsed = start.elapsed();
+        // the first period ends after 1 second, the second one after 2
+        assert!(elapsed > Duration::from_millis(1500), "{elapsed:?}");
+        assert!(elapsed < Duration::from_millis(3500), "{elapsed:?}");
         assert!(matches!(
             &errs.borrow()[..],
             [MqttProtocolError::ReadTimeout]
@@ -2720,7 +2751,8 @@ mod tests {
     ///
     /// HOW:
     /// - Disable keep-alive, enable frame-rate tracking, and complete a two-byte frame in two writes.
-    /// - Verify the echoed bytes and, after two idle seconds, verify the log contains only the successful handler event.
+    /// - Verify the echoed bytes and, after two idle seconds, verify the log contains only the
+    ///   successful handler event and no stop of any kind.
     #[ntex::test]
     async fn test_no_keepalive_err_after_frame_timeout() {
         let (client, server) = Io::create();
@@ -2744,9 +2776,7 @@ mod tests {
                 Ok::<_, DispatcherError<()>>(Some(msg))
             }),
             fn_service(async move |msg: Control<()>| {
-                if let Control::Stop(Reason::Protocol(err)) = msg
-                    && matches!(err.get_ref(), &MqttProtocolError::KeepAliveTimeout)
-                {
+                if matches!(msg, Control::Stop(_)) {
                     data3.lock().unwrap().borrow_mut().push(1);
                 }
                 Ok::<_, ()>(None)
@@ -3911,30 +3941,62 @@ mod tests {
         }
     }
 
-    /// STATEMENT: Disconnect cancels pending request handlers before the dispatcher completes.
+    /// STATEMENT: Disconnect cancels all pending request handlers when the dispatcher completes.
     ///
     /// HOW:
-    /// - Start three pending one-byte handlers with a monitored spawned call for each `Disconnect` mode.
-    /// - Apply disconnection, await completion, and verify the handler-drop probe is set.
+    /// - Start three one-byte handlers that never complete for each `Disconnect` mode, the
+    ///   dispatcher polls the first one and the other ones are spawned. Each logs its own drop.
+    /// - Apply disconnection and verify that the first handler is dropped before the dispatcher
+    ///   completes. The spawned ones are only notified, verify that they are dropped as well.
     #[ntex::test]
     async fn disconnect_with_inflight_calls() {
+        /// Logs the message of a request handler when the handler is dropped.
+        struct Handler(Bytes, Rc<RefCell<Vec<Bytes>>>);
+        impl Drop for Handler {
+            fn drop(&mut self) {
+                self.1.borrow_mut().push(self.0.clone());
+            }
+        }
+
         for d in [Disconnect::Close, Disconnect::Reset, Disconnect::Terminate] {
             let (client, server) = Io::create();
             client.remote_buffer_cap(1024);
-            let dropped = Rc::new(Cell::new(false));
+            let calls = Rc::new(Cell::new(0));
+            let calls2 = calls.clone();
+            let dropped = Rc::new(RefCell::new(Vec::new()));
+            let dropped2 = dropped.clone();
             let (disp, io) = Dispatcher::new_debug(
                 nio::Io::new(server, SharedCfg::new("DBG").add(IoConfig::new())),
                 ByteCodec,
-                pending_service(dropped.clone()),
+                fn_service(move |msg: Bytes| {
+                    calls2.set(calls2.get() + 1);
+                    let handler = Handler(msg, dropped2.clone());
+                    async move {
+                        let _handler = handler;
+                        std::future::pending::<()>().await;
+                        Ok::<_, DispatcherError<()>>(None)
+                    }
+                }),
                 ctl_srv(),
             );
-            let done = spawn_disp(disp);
+            let completed = Rc::new(RefCell::new(Vec::new()));
+            let completed2 = completed.clone();
+            let dropped2 = dropped.clone();
+            let done = spawn_disp(async move {
+                let _ = disp.await;
+                completed2
+                    .borrow_mut()
+                    .extend_from_slice(&dropped2.borrow());
+            });
             client.write("123");
             sleep(Millis(25)).await;
+            assert_eq!(calls.get(), 3);
+            assert!(dropped.borrow().is_empty());
 
             d.apply(&client, &io).await;
             assert_stops(&format!("{d:?}"), &done).await;
-            assert!(dropped.get());
+            assert_eq!(completed.borrow().first().unwrap(), "1", "{d:?}");
+            assert!(wait_until(|| dropped.borrow().len() == 3).await, "{d:?}");
         }
     }
 
@@ -4503,7 +4565,7 @@ mod tests {
     /// HOW:
     /// - Use a one-shot-gated readiness service, a two-byte write watermark, and a peer initially accepting no bytes.
     /// - Send nine bytes, enable peer writes, and verify the entire echo arrives.
-    /// - Close the peer, release readiness, and await dispatcher completion.
+    /// - Close the peer, release readiness, and verify the dispatcher completes within two seconds.
     #[ntex::test]
     async fn service_is_not_ready_and_backpressure() {
         let (ctx, rx) = oneshot::channel();
@@ -4559,11 +4621,7 @@ mod tests {
             ),
             fn_service(async move |_: Control<()>| Ok::<_, ()>(None)),
         );
-        let (tx, rx) = ntex::channel::oneshot::channel();
-        ntex_util::spawn(async move {
-            let _ = disp.await;
-            let _ = tx.send(());
-        });
+        let done = spawn_disp(disp);
 
         client.write("123456789");
         client.remote_buffer_cap(16);
@@ -4571,7 +4629,7 @@ mod tests {
         assert_eq!(res.unwrap(), Bytes::from_static(b"123456789"));
         client.close().await;
         let _ = ctx.send(());
-        let _ = rx.await;
+        assert_stops("service is ready", &done).await;
     }
 
     /// Control service that records `wr` and stop messages
@@ -5198,8 +5256,8 @@ mod tests {
     ///   is the same and its expiry is ignored.
     /// - Report a decode attempt without input and verify the deadline is a full timeout away.
     /// - Report a complete and a partial frame and verify the frame-read timer replaces it.
-    /// - Report a complete frame, arm keep-alive again and verify `stop_timer()` removes the
-    ///   timer, also when it is suspended.
+    /// - Report a complete frame, then verify `stop_timer()` removes an armed keep-alive timer,
+    ///   also when it is suspended.
     #[ntex::test]
     async fn test_keepalive_timer_is_suspended() {
         let (_client, mut dispatcher) = idle_dispatcher(
@@ -5239,12 +5297,17 @@ mod tests {
         assert_eq!(inner.timers.active, Timer::Stopped);
         assert!(!inner.io.timer_handle().is_set());
 
-        inner.update_timer(&input(false, 0));
-        inner.update_timer(&input(true, 0));
-        assert_eq!(inner.timers.active, Timer::Suspended);
-        inner.stop_timer();
-        assert_eq!(inner.timers.active, Timer::Stopped);
-        assert!(!inner.io.timer_handle().is_set());
+        for timer in [Timer::KeepAlive, Timer::Suspended] {
+            inner.update_timer(&input(false, 0));
+            if timer == Timer::Suspended {
+                inner.update_timer(&input(true, 0));
+            }
+            assert_eq!(inner.timers.active, timer);
+            assert!(inner.io.timer_handle().is_set());
+            inner.stop_timer();
+            assert_eq!(inner.timers.active, Timer::Stopped);
+            assert!(!inner.io.timer_handle().is_set());
+        }
     }
 
     /// STATEMENT: A complete frame received with the keep-alive expiry starts a new deadline.

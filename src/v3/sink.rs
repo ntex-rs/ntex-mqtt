@@ -997,6 +997,7 @@ mod tests {
         let res = lazy(|cx| f.as_mut().poll(cx)).await;
         assert_eq!(res, Poll::Ready(Err(SendPacketError::NotAllowed)));
         assert!(sink.is_open());
+        sleep(Millis(50)).await;
         assert!(client.read_any().is_empty());
     }
 
@@ -2338,9 +2339,10 @@ mod tests {
     /// HOW:
     /// - Hold a stream open and reject a second acknowledged publish with `ExpectPayload` and unchanged credit.
     /// - Complete the stream, reject extra and zero-size payload chunks with `UnexpectedPayload`, and send another valid publication.
+    /// - Assert that the peer receives exactly the accepted publications and payload.
     #[ntex::test]
     async fn test_streaming_payload_boundaries() {
-        let (_client, _io, shared, sink) = setup(4);
+        let (client, _io, shared, sink) = setup(4);
         let stream = sink.publish("a").stream_at_most_once(1).await.unwrap();
         assert_eq!(
             sink.publish("b").send_at_least_once(Bytes::new()).await,
@@ -2363,6 +2365,11 @@ mod tests {
             .send_at_most_once(Bytes::new())
             .await
             .unwrap();
+        sleep(Millis(50)).await;
+        assert_eq!(
+            client.read_any(),
+            b"\x30\x04\x00\x01ax\x30\x03\x00\x01b\x30\x03\x00\x01c".as_ref()
+        );
     }
 
     /// STATEMENT: Dropping an unpolled streaming send cancels its payload sender without closing the sink.
@@ -2533,10 +2540,13 @@ mod tests {
     /// HOW:
     /// - Fill the blocked transport and poll a publication, subscription, and unsubscription until pending.
     /// - Force-close the sink and assert `Disconnected` for all three sends and false readiness.
+    /// - Assert that the pending sends add nothing to the write buffer, and that it stays empty
+    ///   after the close discards it.
     #[ntex::test]
     async fn test_backpressured_sends_disconnect() {
         let (client, io, _shared, sink) = setup(4);
         block_writes(&client, &io);
+        let written = io.with_write_dst(|buf| buf.len());
         let mut publish = pin!(sink.publish("a").send_at_least_once(Bytes::new()));
         let mut subscribe = pin!(
             sink.subscribe()
@@ -2549,10 +2559,12 @@ mod tests {
         assert!(is_pending(&mut unsubscribe).await);
         // queued sends reserve credit
         assert_eq!(sink.credit(), 1);
+        assert_eq!(io.with_write_dst(|buf| buf.len()), written);
         sink.force_close();
         assert_eq!(publish.await, Err(SendPacketError::Disconnected));
         assert_eq!(subscribe.await, Err(SendPacketError::Disconnected));
         assert_eq!(unsubscribe.await, Err(SendPacketError::Disconnected));
         assert!(!sink.ready().await);
+        assert_eq!(io.with_write_dst(|buf| buf.len()), 0);
     }
 }

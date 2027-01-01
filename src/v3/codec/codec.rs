@@ -770,6 +770,7 @@ mod tests {
     ///
     /// HOW:
     /// - Try empty or wildcard topics and invalid `QoS 0` duplicate/identifier flags.
+    /// - Encode `QoS 1` and `QoS 2` packets without an identifier and check `PacketIdRequired`.
     /// - Check rejection leaves no bytes, while valid `QoS 0` and duplicate `QoS 1` packets encode.
     #[test]
     fn test_encode_publish_sender_rules() {
@@ -807,6 +808,18 @@ mod tests {
         ];
         for pkt in invalid {
             assert_rejected(&codec, Encoded::Publish(pkt, None));
+        }
+        for qos in [QoS::AtLeastOnce, QoS::ExactlyOnce] {
+            let pkt = Publish {
+                qos,
+                ..publish.clone()
+            };
+            let mut buf = BytePages::default();
+            assert_eq!(
+                codec.encode(Encoded::Publish(pkt, None), &mut buf),
+                Err(EncodeError::PacketIdRequired)
+            );
+            assert!(buf.is_empty());
         }
 
         assert_encoded(&codec, Encoded::Publish(publish.clone(), None));

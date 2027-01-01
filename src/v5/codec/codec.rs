@@ -1003,6 +1003,7 @@ mod tests {
     ///
     /// HOW:
     /// - Reject empty or wildcard topics, duplicate delivery at quality-of-service zero, and an unexpected identifier.
+    /// - Check `PacketIdRequired` for higher qualities of service without an identifier.
     /// - Accept valid normal and aliased topics and an identified redelivery, checking invalid packets write nothing.
     #[test]
     fn test_encode_publish_sender_rules() {
@@ -1036,6 +1037,18 @@ mod tests {
         ];
         for pkt in invalid {
             assert_rejected(&codec, Encoded::Publish(pkt, None));
+        }
+        for qos in [QoS::AtLeastOnce, QoS::ExactlyOnce] {
+            let pkt = Publish {
+                qos,
+                ..publish.clone()
+            };
+            let mut buf = BytePages::default();
+            assert_eq!(
+                codec.encode(Encoded::Publish(pkt, None), &mut buf),
+                Err(EncodeError::PacketIdRequired)
+            );
+            assert!(buf.is_empty());
         }
 
         assert_encoded(&codec, Encoded::Publish(publish.clone(), None));
@@ -2050,8 +2063,10 @@ mod tests {
     /// HOW:
     /// - Negotiate `request_problem_info = false` through a decoded `CONNECT`.
     /// - Round-trip each affected packet with diagnostics enabled and compare all fields.
-    /// - Limit output to the diagnostic-free size and compare with encoding the stripped packet.
+    /// - Encode it without an outbound limit and with a limit of the diagnostic-free size, and
+    ///   compare both with encoding the stripped packet.
     #[test]
+    #[allow(clippy::too_many_lines)]
     fn test_no_problem_info_all_packet_types() {
         let encode = |codec: &Codec, packet: Packet| {
             let mut bytes = BytePages::default();
@@ -2150,9 +2165,10 @@ mod tests {
             assert_eq!(decode(&normal), original);
             let stripped = encode(&Codec::new(), expected.clone());
             assert!(normal.len() > stripped.len());
+            codec.set_max_outbound_size(0);
+            assert_eq!(encode(&codec, original.clone()), stripped);
             codec.set_max_outbound_size(stripped.len() as u32);
-            let encoded = encode(&codec, original);
-            assert_eq!(encoded, stripped);
+            assert_eq!(encode(&codec, original), stripped);
         }
     }
 

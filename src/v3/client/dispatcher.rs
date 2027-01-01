@@ -853,7 +853,8 @@ mod tests {
     ///
     /// HOW:
     /// - Deliver `PINGRESP` and assert no response, no pending ping, and an active connection.
-    /// - Deliver `CONNECT`, `CONNACK`, `PINGREQ`, and `DISCONNECT` and check each unexpected packet type.
+    /// - Deliver `CONNECT`, `CONNACK`, `SUBSCRIBE`, `UNSUBSCRIBE`, `PINGREQ`, and `DISCONNECT` and
+    ///   check each unexpected packet type.
     #[ntex::test]
     async fn test_unexpected_packets() {
         let (_io, shared, disp) = qos2_dispatcher(&Rc::default(), &Rc::default());
@@ -874,6 +875,20 @@ mod tests {
                     session_present: false,
                 }),
                 packet_type::CONNACK,
+            ),
+            (
+                Packet::Subscribe {
+                    packet_id: pid(1),
+                    topic_filters: vec![("a".into(), QoS::AtMostOnce)],
+                },
+                packet_type::SUBSCRIBE,
+            ),
+            (
+                Packet::Unsubscribe {
+                    packet_id: pid(1),
+                    topic_filters: vec!["a".into()],
+                },
+                packet_type::UNSUBSCRIBE,
             ),
             (Packet::PingRequest, packet_type::PINGREQ),
             (Packet::Disconnect, packet_type::DISCONNECT),

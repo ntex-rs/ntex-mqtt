@@ -70,8 +70,9 @@ mod tests {
     fn assert_decode_packet<B: AsRef<[u8]>>(bytes: B, res: &Packet) {
         let bytes = bytes.as_ref();
         let fixed = bytes[0];
-        let (_len, consumed) = decode_variable_length_v5(&bytes[1..]).unwrap().unwrap();
+        let (len, consumed) = decode_variable_length_v5(&bytes[1..]).unwrap().unwrap();
         let cur = Bytes::copy_from_slice(&bytes[consumed + 1..]);
+        assert_eq!(cur.len(), len as usize, "invalid length in {bytes:X?}");
         let mut tmp = BytePages::default();
         ntex_codec::Encoder::encode(
             &crate::v5::codec::Codec::new(),
@@ -622,7 +623,7 @@ mod tests {
             reason_string: None,
         });
 
-        assert_decode_packet(b"\x90\x05\x12\x34\x00\x01\x80\x02", &p);
+        assert_decode_packet(b"\x90\x06\x12\x34\x00\x01\x80\x02", &p);
 
         let p = Packet::Unsubscribe(Unsubscribe {
             packet_id: packet_id(0x1234),

@@ -420,6 +420,7 @@ mod tests {
     /// HOW:
     /// - Build a configuration with nondefault values for every setter.
     /// - Assert all stored limits, timeout values, and configuration name.
+    /// - Disable the outgoing publish limit with `0` and assert the maximum number of packet ids.
     #[test]
     fn setters() {
         let cfg = MqttServiceConfig::default()
@@ -453,5 +454,9 @@ mod tests {
         assert_eq!(cfg.handshake_timeout, Seconds(11));
         assert_eq!(cfg.protocol_version_timeout, Millis(12_000));
         assert_eq!(MqttServiceConfig::NAME, "MQTT Service configuration");
+
+        let cfg = cfg.set_max_send(0);
+        assert_eq!(cfg.max_send, Some(u16::MAX));
+        assert_eq!(cfg.max_send(), u16::MAX);
     }
 }
