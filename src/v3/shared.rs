@@ -74,6 +74,8 @@ bitflags::bitflags! {
     struct Flags: u8 {
         /// Marks the client side of the connection.
         const CLIENT          = 0b0000_0001;
+        /// Packets from the peer are no longer handled, new sends fail.
+        const STOPPED         = 0b0000_0010;
         /// Marks that a callback for nonblocking publish acknowledgments was installed.
         const ON_PUBLISH_ACK  = 0b0000_0100; // on-publish-ack callback
         /// Set after PINGREQ until the matching PINGRESP is received.
@@ -334,9 +336,9 @@ impl MqttShared {
         }
     }
 
-    /// Returns whether the transport still accepts connection operations.
+    /// Returns whether the connection is open and packets from the peer are handled.
     pub(super) fn is_active(&self) -> bool {
-        self.io.is_active()
+        self.io.is_active() && !self.flags.get().contains(Flags::STOPPED)
     }
 
     /// Returns whether send credit is available and write backpressure is off.
@@ -849,6 +851,25 @@ impl FrameState for MqttShared {
     #[inline]
     fn is_last_taken(&self) -> bool {
         self.flags.get().contains(Flags::DISCONNECT_TAKEN)
+    }
+
+    #[inline]
+    fn publish_qos(&self, item: &codec::Decoded) -> Option<QoS> {
+        match item {
+            codec::Decoded::Publish(publish, ..) if !self.is_client() => Some(publish.qos),
+            _ => None,
+        }
+    }
+
+    fn fail_payload(&self) {
+        self.drop_payload(&PayloadError::Disconnected);
+    }
+
+    fn fail_acks(&self) {
+        let mut flags = self.flags.get();
+        flags.insert(Flags::STOPPED);
+        self.flags.set(flags);
+        self.clear_queues();
     }
 
     #[inline]

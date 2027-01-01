@@ -3,18 +3,21 @@
 mod timer;
 
 use std::task::{Context, Poll, ready};
-use std::{cell::Cell, cell::RefCell, collections::VecDeque, future::Future, io, pin::Pin, rc::Rc};
+use std::{cell::Cell, cell::RefCell, collections::VecDeque, io, pin::Pin, rc::Rc};
+use std::{future::Future, future::poll_fn};
 
 use ntex_codec::{Decoder, Encoder};
 use ntex_io::{CloseReason, Decoded, IoBoxed, IoRef, IoStatusUpdate, RecvError};
 use ntex_service::{cfg::Configuration, pipeline::Pipeline, pipeline::PipelineCall};
+use ntex_util::channel::condition::{Condition, ConditionResult};
 use ntex_util::time::{Seconds, Sleep, sleep};
-use ntex_util::{channel::condition::Condition, future::Either, future::select, spawn_detached};
+use ntex_util::{spawn_detached, task::LocalWaker};
 
 use self::timer::{Timer, Timers};
 use crate::config::MqttServiceConfig;
 use crate::control::{Control, Reason};
 use crate::error::{DecodeError, DispatcherError, EncodeError, MqttProtocolError};
+use crate::types::QoS;
 
 /// The response queue is released once it is empty and its capacity is above
 /// this number of slots.
@@ -37,6 +40,9 @@ bitflags::bitflags! {
         const STOP_TAKEN = 0b0000_0100;
         /// Other calls are cancelled, the last item was waiting for them
         const CALLS_CANCELLED = 0b0000_1000;
+        /// The peer closed the connection or just its sending side, it can still read
+        /// responses after the stop message in the second case
+        const READS_RESPONSES = 0b0001_0000;
     }
 }
 
@@ -97,6 +103,20 @@ pub trait FrameState: Decoder + Encoder {
     fn is_output_full(&self) -> bool {
         false
     }
+
+    /// Returns the `QoS` of a publish received by a server, `None` for other items.
+    ///
+    /// Publishes allowed by `set_handle_qos_after_disconnect()` are not cancelled
+    /// after the stop message, unless their payload is incomplete.
+    fn publish_qos(&self, _: &<Self as Decoder>::Item) -> Option<QoS> {
+        None
+    }
+
+    /// Fails the payload the peer did not complete.
+    fn fail_payload(&self) {}
+
+    /// Fails waits for acks, and those that start later.
+    fn fail_acks(&self) {}
 }
 
 impl<T: FrameState> FrameState for Rc<T> {
@@ -126,6 +146,21 @@ impl<T: FrameState> FrameState for Rc<T> {
     #[inline]
     fn is_output_full(&self) -> bool {
         (**self).is_output_full()
+    }
+
+    #[inline]
+    fn publish_qos(&self, item: &<T as Decoder>::Item) -> Option<QoS> {
+        (**self).publish_qos(item)
+    }
+
+    #[inline]
+    fn fail_payload(&self) {
+        (**self).fail_payload();
+    }
+
+    #[inline]
+    fn fail_acks(&self) {
+        (**self).fail_acks();
     }
 }
 
@@ -202,10 +237,16 @@ where
     held: Option<Held<Request<Codec>>>,
     /// Time the paused service has to become ready, the peer closed its sending side
     read_closed: Option<Sleep>,
-    /// Cancels spawned calls, it is notified after the service shutdown, or earlier if
-    /// the last packet waits longer than the io shutdown timeout. Calls are cancelled
-    /// as well if the dispatcher is dropped
-    stopping: Condition,
+    /// Publishes up to this `QoS` can complete after the stop message
+    finish_qos: Option<QoS>,
+    /// Number of the last publish that can complete after the stop message
+    last_publish: usize,
+    /// Number of this publish while its payload is incomplete, otherwise zero
+    incomplete: usize,
+    /// Cancels spawned calls, except for complete publishes that can complete after the
+    /// stop message. The value is the number of the incomplete publish. All calls are
+    /// cancelled if the dispatcher is dropped
+    stopping: Condition<usize>,
 }
 
 /// Packet decoded after the io is closed while the service is paused.
@@ -232,12 +273,36 @@ where
     queue: RefCell<VecDeque<QueueSlot<Codec>>>,
     /// Pending call polled by the dispatcher, other pending calls are spawned
     response: Cell<Option<ServiceCall<Codec, E>>>,
-    /// Queue index of the polled call, `None` for an unordered call
-    response_idx: Cell<Option<usize>>,
+    /// Accounting of the polled call
+    response_call: Cell<PendingCall>,
     /// Pending unordered calls, they count towards `max_queue`
     unordered: Cell<usize>,
+    /// Pending calls of publishes that can complete after the stop message
+    finishing: Cell<usize>,
+    /// Payload chunks among these calls
+    finishing_chunks: Cell<usize>,
+    /// Dispatcher waiting for these calls
+    finished: LocalWaker,
     /// Limit on queued ordered responses plus pending unordered calls; zero is unlimited.
     max_queue: usize,
+}
+
+/// Accounting of a pending call, it is released once the call completes.
+#[derive(Copy, Clone, Debug, Default)]
+struct PendingCall {
+    /// Response queue index, `None` for an unordered call
+    idx: Option<usize>,
+    /// Number of the publish that can complete after the stop message, otherwise zero
+    publish: usize,
+    /// The call is a payload chunk of this publish
+    chunk: bool,
+}
+
+impl PendingCall {
+    /// Returns `true` if the stop cancels the call.
+    fn is_cancelled(self, incomplete: usize) -> bool {
+        self.publish == 0 || self.publish == incomplete
+    }
 }
 
 /// Dispatcher phases from normal decoding through service and transport shutdown.
@@ -253,6 +318,8 @@ enum IoDispatcherState<Codec: FrameState + 'static, E: 'static, Err: 'static> {
     Last(ServiceCall<Codec, E>),
     /// Wait for pending backpressure handling, then deliver the stop control call.
     Stop(ControlCall<Codec, E, Err>),
+    /// Wait for publishes that can complete after the stop message, without a limit.
+    Finish(Option<Result<(), Err>>),
     /// Shut down the request service, retaining the eventual dispatcher result.
     Shutdown(Option<Result<(), Err>>),
     /// Pending calls are cancelled, await transport shutdown before returning the result.
@@ -288,8 +355,11 @@ where
             base: Cell::new(0),
             queue: RefCell::new(VecDeque::new()),
             response: Cell::new(None),
-            response_idx: Cell::new(None),
+            response_call: Cell::new(PendingCall::default()),
             unordered: Cell::new(0),
+            finishing: Cell::new(0),
+            finishing_chunks: Cell::new(0),
+            finished: LocalWaker::new(),
             max_queue: cfg.max_queue,
         });
         let keepalive_timeout = io.cfg().keepalive_timeout();
@@ -308,6 +378,9 @@ where
                 stop_timeout: None,
                 held: None,
                 read_closed: None,
+                finish_qos: cfg.handle_qos_after_disconnect,
+                last_publish: 0,
+                incomplete: 0,
                 stopping: Condition::new(),
                 st: IoDispatcherState::Processing,
             },
@@ -379,17 +452,33 @@ where
     fn complete(
         &self,
         item: ServiceResult<Codec, E>,
-        response_idx: Option<usize>,
+        call: PendingCall,
         io: &IoRef,
         codec: &Codec,
     ) -> bool {
-        if let Some(idx) = response_idx {
+        let wake = if let Some(idx) = call.idx {
             self.handle_result(item, idx, io, codec)
         } else {
             let len = self.queue.borrow().len();
             let was_full = self.is_full(len);
             self.unordered.set(self.unordered.get() - 1);
             self.write_result(item, io, codec) || (was_full && !self.is_full(len))
+        };
+        self.release(call);
+        wake
+    }
+
+    /// Wakes the stopped dispatcher after the last call it waits for.
+    fn release(&self, call: PendingCall) {
+        if call.publish != 0 {
+            if call.chunk {
+                self.finishing_chunks.set(self.finishing_chunks.get() - 1);
+            }
+            let count = self.finishing.get() - 1;
+            self.finishing.set(count);
+            if count == 0 {
+                self.finished.wake();
+            }
         }
     }
 
@@ -455,7 +544,7 @@ where
             if let Poll::Ready(item) = Pin::new(&mut fut).poll(cx) {
                 inner.state.complete(
                     item,
-                    inner.state.response_idx.get(),
+                    inner.state.response_call.get(),
                     inner.io.as_ref(),
                     &inner.codec,
                 );
@@ -533,15 +622,13 @@ where
                 IoDispatcherState::Last(_) => ready!(inner.poll_last(cx)),
                 // wait for the control service to handle the stop message
                 IoDispatcherState::Stop(_) => ready!(inner.poll_stop(cx)),
+                IoDispatcherState::Finish(_) => ready!(inner.poll_finish(cx)),
                 // shutdown service
                 IoDispatcherState::Shutdown(ref mut res) => {
                     ready!(inner.service.poll_shutdown(cx));
                     log::trace!("{}: Service shutdown is completed, stop", inner.io.tag());
-                    // cancel in-flight calls, the polled one is dropped as well,
-                    // otherwise it runs until the io is closed
-                    inner.stopping.notify(());
-                    drop(inner.state.response.take());
                     inner.st = IoDispatcherState::ShutdownIo(res.take());
+                    inner.cancel_calls();
                 }
                 IoDispatcherState::ShutdownIo(ref mut res) => {
                     let _ = ready!(inner.io.poll_shutdown(cx));
@@ -566,17 +653,41 @@ where
         if let Some(reason) = msg.close_reason() {
             self.io.set_close_reason(reason);
         }
+        self.flags.set(
+            Flags::READS_RESPONSES,
+            matches!(msg, Control::Stop(Reason::PeerGone(_))),
+        );
         self.timers.active = Timer::Stopped;
         self.io.stop_timer();
         self.st = IoDispatcherState::Stop(self.control.call_static(msg));
+    }
+
+    /// Cancels pending calls, except for complete publishes that can complete after
+    /// the stop message.
+    ///
+    /// The polled call is dropped, otherwise it runs until the io is closed.
+    fn cancel_calls(&mut self) {
+        self.stopping.notify(self.incomplete);
+        if self.state.response_call.get().is_cancelled(self.incomplete)
+            && let Some(fut) = self.state.response.take()
+        {
+            drop(fut);
+            // responses of the publishes that complete later are queued behind it
+            if self.state.finishing.get() != 0 {
+                let call = self.state.response_call.take();
+                self.state
+                    .complete(Ok(None), call, self.io.as_ref(), &self.codec);
+            }
+        }
     }
 
     /// Completes the call of the last item, then sends the stop message.
     ///
     /// The io shutdown timeout limits the wait for the application handler, not
     /// the handler itself. The other calls are cancelled after the first timeout,
-    /// they can hold what the item waits for. The item is dropped after the second
-    /// one, the service is not ready.
+    /// they can hold what the item waits for. Publishes that can complete after the
+    /// stop message are not cancelled, the item waits for them without a limit. It is
+    /// dropped after the second timeout, the service is not ready.
     fn poll_last(&mut self, cx: &mut Context<'_>) -> Poll<()> {
         // service may rely on poll_ready for response results
         if !self.flags.contains(Flags::READY_ERR)
@@ -593,13 +704,15 @@ where
             self.state.write_result(res, self.io.as_ref(), &self.codec);
         } else if self.codec.is_last_taken() {
             return Poll::Pending;
+        } else if self.flags.contains(Flags::CALLS_CANCELLED) && self.state.finishing.get() != 0 {
+            self.state.finished.register(cx.waker());
+            return Poll::Pending;
         } else {
             ready!(self.poll_stop_timeout(cx));
             if !self.flags.contains(Flags::CALLS_CANCELLED) {
                 log::trace!("{}: Last packet is waiting, cancel calls", self.io.tag());
                 self.flags.insert(Flags::CALLS_CANCELLED);
-                self.stopping.notify(());
-                drop(self.state.response.take());
+                self.cancel_calls();
                 self.stop_timeout = None;
                 return Poll::Ready(());
             }
@@ -620,7 +733,52 @@ where
         self.io.set_close_reason(CloseReason::Service);
         self.timers.active = Timer::Stopped;
         self.io.stop_timer();
-        self.st = IoDispatcherState::Shutdown(Some(Err(err)));
+        self.shutdown(Err(err));
+    }
+
+    /// Shuts down the service and io, publishes that can complete after the stop
+    /// message are awaited first. Other calls are cancelled at once in this case.
+    fn shutdown(&mut self, res: Result<(), Err>) {
+        if self.state.finishing.get() == 0 {
+            self.st = IoDispatcherState::Shutdown(Some(res));
+            return;
+        }
+        log::trace!("{}: Wait for publish handlers", self.io.tag());
+
+        self.cancel_calls();
+        // chunks that are not handled yet belong to a complete payload
+        if self.state.finishing_chunks.get() == 0 {
+            self.codec.fail_payload();
+        }
+        self.codec.fail_acks();
+        // responses are dropped once the io is closed
+        if !self.flags.contains(Flags::READS_RESPONSES) {
+            self.io.close();
+        }
+        self.st = IoDispatcherState::Finish(Some(res));
+    }
+
+    /// Waits for publishes that can complete after the stop message.
+    fn poll_finish(&mut self, cx: &mut Context<'_>) -> Poll<()> {
+        self.poll_service_stopped(cx);
+
+        if self.state.finishing.get() != 0 {
+            self.state.finished.register(cx.waker());
+            return Poll::Pending;
+        }
+        if let IoDispatcherState::Finish(ref mut res) = self.st {
+            self.st = IoDispatcherState::Shutdown(res.take());
+        }
+        Poll::Ready(())
+    }
+
+    /// Polls the service during stop, it may rely on `poll_ready` for response results.
+    fn poll_service_stopped(&mut self, cx: &mut Context<'_>) {
+        if !self.flags.contains(Flags::READY_ERR)
+            && let Poll::Ready(Err(_)) = self.service.poll_ready(cx)
+        {
+            self.flags.insert(Flags::READY_ERR);
+        }
     }
 
     /// Delivers the stop message to the control service, after the pending
@@ -630,12 +788,7 @@ where
     /// the wait for the pending message and for the readiness of the control
     /// service, it does not limit the handling of the stop message.
     fn poll_stop(&mut self, cx: &mut Context<'_>) -> Poll<()> {
-        // service may rely on poll_ready for response results
-        if !self.flags.contains(Flags::READY_ERR)
-            && let Poll::Ready(Err(_)) = self.service.poll_ready(cx)
-        {
-            self.flags.insert(Flags::READY_ERR);
-        }
+        self.poll_service_stopped(cx);
 
         if self.wr_call.is_some() {
             self.poll_wr(cx);
@@ -662,6 +815,8 @@ where
             Poll::Ready(res) => res.map(|item| {
                 if let Some(item) = item {
                     let _ = self.io.encode(item, &self.codec);
+                    // it is a DISCONNECT, nothing is sent after it
+                    self.flags.remove(Flags::READS_RESPONSES);
                 }
             }),
             Poll::Pending if self.flags.contains(Flags::STOP_TAKEN) => return Poll::Pending,
@@ -674,11 +829,11 @@ where
                 Ok(())
             }
         };
-        self.st = IoDispatcherState::Shutdown(Some(res));
+        self.shutdown(res);
         Poll::Ready(())
     }
 
-    /// Completes once the current wait of the stop message takes longer than
+    /// Completes once the current wait of the stop takes longer than
     /// the io shutdown timeout.
     fn poll_stop_timeout(&mut self, cx: &mut Context<'_>) -> Poll<()> {
         self.stop_timeout
@@ -746,6 +901,22 @@ where
         self.st = IoDispatcherState::Last(self.service.call_static(item));
     }
 
+    /// Returns the number of the publish the item belongs to if it can complete after the
+    /// stop message, otherwise zero, and whether the item is its payload chunk.
+    fn finish_publish(&mut self, item: &Request<Codec>, max_qos: QoS) -> (usize, bool) {
+        let (publish, chunk) = match self.codec.publish_qos(item) {
+            Some(qos) if qos <= max_qos => {
+                self.last_publish = self.last_publish.wrapping_add(1).max(1);
+                (self.last_publish, false)
+            }
+            Some(_) => (0, false),
+            // no other packets are received until the payload is complete
+            None => (self.incomplete, self.incomplete != 0),
+        };
+        self.incomplete = if self.codec.is_partial() { publish } else { 0 };
+        (publish, chunk)
+    }
+
     /// Starts a request, queues ordered responses, and spawns calls beyond the one polled locally.
     ///
     /// Spawned calls register their stop waiter before spawning so shutdown cannot
@@ -756,6 +927,10 @@ where
             return;
         }
         let ordered = self.codec.is_ordered(&item);
+        let (publish, chunk) = match self.finish_qos {
+            Some(max_qos) => self.finish_publish(&item, max_qos),
+            None => (0, false),
+        };
         // Reuse cached readiness unless the service has notified a change.
         let mut fut = self.service.call_static(item);
         let result = Pin::new(&mut fut).poll(cx);
@@ -763,12 +938,25 @@ where
 
         // unordered calls do not keep a slot in the queue
         let mut push_pending = || {
-            if ordered {
+            let idx = if ordered {
                 queue.push_back(None);
                 Some(self.state.base.get().wrapping_add(queue.len() - 1))
             } else {
                 self.state.unordered.set(self.state.unordered.get() + 1);
                 None
+            };
+            if publish != 0 {
+                self.state.finishing.set(self.state.finishing.get() + 1);
+                if chunk {
+                    self.state
+                        .finishing_chunks
+                        .set(self.state.finishing_chunks.get() + 1);
+                }
+            }
+            PendingCall {
+                idx,
+                publish,
+                chunk,
             }
         };
 
@@ -785,7 +973,7 @@ where
         } else if let Some(resp) = self.state.response.take() {
             // only one pending call is polled by the dispatcher, spawn the rest
             self.state.response.set(Some(resp));
-            let response_idx = push_pending();
+            let call = push_pending();
 
             let st = self.io.get_ref();
             let codec = self.codec.clone();
@@ -796,17 +984,24 @@ where
             let _ = stopping.poll_ready(cx);
 
             spawn_detached(async move {
-                let item = match select(fut, stopping).await {
-                    Either::Left(item) => item,
-                    Either::Right(_) => Ok(None),
-                };
-                if state.complete(item, response_idx, &st, &codec) {
+                let item = poll_fn(move |cx| {
+                    if let Poll::Ready(item) = Pin::new(&mut fut).poll(cx) {
+                        return Poll::Ready(item);
+                    }
+                    while let ConditionResult::Value(incomplete) = ready!(stopping.poll_ready(cx)) {
+                        if call.is_cancelled(incomplete) {
+                            break;
+                        }
+                    }
+                    Poll::Ready(Ok(None))
+                })
+                .await;
+                if state.complete(item, call, &st, &codec) {
                     st.notify_dispatcher();
                 }
             });
         } else {
-            let response_idx = push_pending();
-            self.state.response_idx.set(response_idx);
+            self.state.response_call.set(push_pending());
             self.state.response.set(Some(fut));
         }
     }
@@ -2328,9 +2523,14 @@ mod tests {
     }
 
     /// Decodes one byte per item, `p` and `P` are followed by more parts of a
-    /// streamed packet
+    /// streamed packet, `p` is a `QoS 0` publish
     #[derive(Clone, Default)]
-    struct ChunkCodec(Rc<Cell<bool>>);
+    struct ChunkCodec {
+        /// More parts of the last item follow.
+        partial: Rc<Cell<bool>>,
+        /// Set once the incomplete payload is failed.
+        failed: Rc<Cell<bool>>,
+    }
 
     impl Encoder for ChunkCodec {
         type Item = Bytes;
@@ -2347,7 +2547,15 @@ mod tests {
         type Queued = Bytes;
 
         fn is_partial(&self) -> bool {
-            self.0.get()
+            self.partial.get()
+        }
+
+        fn publish_qos(&self, item: &Bytes) -> Option<QoS> {
+            (item == "p").then_some(QoS::AtMostOnce)
+        }
+
+        fn fail_payload(&self) {
+            self.failed.set(true);
         }
     }
 
@@ -2359,7 +2567,7 @@ mod tests {
             if src.is_empty() {
                 Ok(None)
             } else {
-                self.0.set(src[0] == b'p' || src[0] == b'P');
+                self.partial.set(src[0] == b'p' || src[0] == b'P');
                 Ok(Some(src.split_to(1)))
             }
         }
@@ -2993,7 +3201,7 @@ mod tests {
     }
 
     /// One-byte decoder with decode failure on `E`, encode failure on `X`, unordered `q`,
-    /// and last item `z`.
+    /// `QoS 0` publish `p`, and last item `z`.
     #[derive(Clone)]
     struct ByteCodec;
 
@@ -3020,6 +3228,10 @@ mod tests {
 
         fn is_last(&self, item: &Bytes) -> bool {
             item == "z"
+        }
+
+        fn publish_qos(&self, item: &Bytes) -> Option<QoS> {
+            (item == "p").then_some(QoS::AtMostOnce)
         }
     }
 
@@ -4561,6 +4773,170 @@ mod tests {
         io.terminate();
         assert_stops("stop is handled", &done).await;
         assert_eq!(finished.get(), 3);
+    }
+
+    /// Closes the io while the calls are running, with `QoS 0` publishes allowed after that.
+    ///
+    /// Call `p` takes `delay`, `c` takes it as well if `slow_chunk` is set, otherwise it completes
+    /// at once. Call `z` completes once one call is dropped, others never complete.
+    /// Returns completed calls, the number of calls left 300 ms after the io is closed, and the
+    /// time the dispatcher needed to stop.
+    async fn run_allowed_calls<C>(
+        codec: C,
+        frames: &'static str,
+        delay: Millis,
+        slow_chunk: bool,
+    ) -> (String, usize, Duration)
+    where
+        C: FrameState<Response = Bytes>
+            + Decoder<Item = Bytes, Error = DecodeError>
+            + Encoder<Item = Bytes, Error = EncodeError>
+            + Clone
+            + 'static,
+    {
+        let (client, server) = Io::create();
+        client.remote_buffer_cap(1024);
+        let cfg = SharedCfg::new("DBG")
+            .add(IoConfig::new())
+            .add(MqttServiceConfig::new().set_handle_qos_after_disconnect(Some(QoS::AtMostOnce)));
+        let calls = Rc::new(());
+        let log = Rc::new(RefCell::new(String::new()));
+        let (calls2, log2) = (calls.clone(), log.clone());
+        let (disp, io) = Dispatcher::new_debug(
+            nio::Io::new(server, cfg),
+            codec,
+            fn_service(async move |msg: Bytes| {
+                let _call = calls2.clone();
+                match &msg[..] {
+                    b"p" => sleep(delay).await,
+                    b"c" if slow_chunk => sleep(delay).await,
+                    b"c" => (),
+                    _ => std::future::pending().await,
+                }
+                log2.borrow_mut().push(msg[0] as char);
+                Ok::<_, DispatcherError<()>>(None)
+            }),
+            ctl_srv(),
+        );
+        let done = spawn_disp(disp);
+        // one reference is kept here and one by the service
+        let running = || Rc::strong_count(&calls).saturating_sub(2);
+
+        client.write(frames);
+        sleep(Millis(25)).await;
+        io.terminate();
+        let now = std::time::Instant::now();
+        sleep(Millis(300)).await;
+        let left = running();
+        while !done.get() {
+            assert!(
+                now.elapsed() < Duration::from_secs(5),
+                "{frames}: still open"
+            );
+            sleep(Millis(10)).await;
+        }
+        // spawned calls are dropped once their tasks run
+        sleep(Millis(50)).await;
+        assert_eq!(running(), 0, "{frames}: calls are not dropped");
+        let log = log.borrow().clone();
+        (log, left, now.elapsed())
+    }
+
+    /// STATEMENT: Publishes allowed after a disconnect complete without a time limit, other calls
+    /// are cancelled at once.
+    ///
+    /// HOW:
+    /// - Run one polled and one spawned publish for 1300 ms, longer than the one-second io shutdown
+    ///   timeout, next to a call that never completes. Repeat with this call as the polled one.
+    /// - Assert only the publishes are left 300 ms after the io is closed, and both complete.
+    /// - Run only a call that never completes, assert the dispatcher stops at once.
+    #[ntex::test]
+    async fn allowed_calls_after_stop() {
+        for frames in ["pp1", "1pp"] {
+            let (log, left, _) = run_allowed_calls(ByteCodec, frames, Millis(1300), false).await;
+            assert_eq!((&*log, left), ("pp", 2), "{frames}");
+        }
+
+        let (log, _, time) = run_allowed_calls(ByteCodec, "1", Millis(1300), false).await;
+        assert_eq!(log, "");
+        assert!(time < Duration::from_millis(600), "{time:?}");
+    }
+
+    /// STATEMENT: A publish with an incomplete payload is cancelled after the stop message even if
+    /// its `QoS` is allowed, the payload chunks of a complete one are not.
+    ///
+    /// HOW:
+    /// - Run a complete publish and its chunk for 600 ms, followed by an incomplete publish.
+    /// - Assert only the first two calls complete, and the payload is not failed while the chunk is
+    ///   waiting.
+    /// - Repeat with a chunk that completes at once, assert the payload is failed.
+    #[ntex::test]
+    async fn incomplete_publish_after_stop() {
+        for (slow_chunk, calls, left) in [(true, "pc", 2), (false, "cp", 1)] {
+            let codec = ChunkCodec::default();
+            let failed = codec.failed.clone();
+            let res = run_allowed_calls(codec, "pcp", Millis(600), slow_chunk).await;
+            assert_eq!((&*res.0, res.1), (calls, left));
+            assert_eq!(failed.get(), !slow_chunk);
+        }
+    }
+
+    /// STATEMENT: The io is closed before the dispatcher waits for publishes allowed after a
+    /// disconnect, unless the peer can still read their responses.
+    ///
+    /// HOW:
+    /// - Run a publish for 600 ms, stop the dispatcher by a service error or by closing the
+    ///   sending side of the client. In the second case the control service responds with `d`, its
+    ///   `DISCONNECT`, or not at all.
+    /// - Assert 300 ms later the io is open only if there is no such response, and only then the
+    ///   client gets the response of the publish.
+    /// - Repeat this case with a call before the publish that never completes, it is cancelled and
+    ///   does not hold the response.
+    #[ntex::test]
+    async fn io_is_closed_before_allowed_calls_complete() {
+        for (frames, stop_response, is_open, output) in [
+            ("pe", None, false, ""),
+            ("p", Some("d"), false, "d"),
+            ("p", None, true, "p"),
+            ("1p", None, true, "p"),
+        ] {
+            let (client, server) = Io::create();
+            client.remote_buffer_cap(1024);
+            let cfg = SharedCfg::new("DBG").add(IoConfig::new()).add(
+                MqttServiceConfig::new().set_handle_qos_after_disconnect(Some(QoS::AtMostOnce)),
+            );
+            let finished = Rc::new(Cell::new(false));
+            let finished2 = finished.clone();
+            let (disp, io) = Dispatcher::new_debug(
+                nio::Io::new(server, cfg),
+                ByteCodec,
+                fn_service(async move |msg: Bytes| {
+                    match &msg[..] {
+                        b"e" => return Err(DispatcherError::Service(())),
+                        b"1" => std::future::pending().await,
+                        _ => sleep(Millis(600)).await,
+                    }
+                    finished2.set(true);
+                    Ok(Some(msg))
+                }),
+                fn_service(async move |_: Control<()>| {
+                    Ok::<_, ()>(stop_response.map(|s: &str| Bytes::copy_from_slice(s.as_bytes())))
+                }),
+            );
+            let done = spawn_disp(disp);
+            client.write(frames);
+            sleep(Millis(25)).await;
+            if frames != "pe" {
+                client.close().await;
+            }
+            sleep(Millis(300)).await;
+            assert!(!finished.get());
+            assert_eq!(io.is_active(), is_open, "{frames}, {stop_response:?}");
+
+            assert_stops(frames, &done).await;
+            assert!(finished.get());
+            assert_eq!(client.read_any(), output, "{frames}, {stop_response:?}");
+        }
     }
 
     /// STATEMENT: Output flush and shutdown can progress when a request simultaneously invalidates readiness and enables backpressure.

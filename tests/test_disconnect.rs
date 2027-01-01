@@ -1,11 +1,11 @@
-//! Delivery of a received `DISCONNECT`, every case runs with a v3 and a v5 server.
+//! Handlers of a connection that ends, every case runs with v3 and v5.
 
 use std::io::{Read, Write};
-use std::net::TcpStream;
+use std::net::{Shutdown, TcpListener, TcpStream};
 use std::sync::{Arc, Mutex};
 use std::{convert::Infallible, time::Duration, time::Instant};
 
-use ntex::service::{Ctx, Service, cfg::SharedCfg, factory};
+use ntex::service::{Ctx, Pipeline, Service, cfg::SharedCfg, factory, fn_service};
 use ntex::time::{Millis, sleep, timeout};
 use ntex::{server, util::Bytes};
 
@@ -52,14 +52,14 @@ impl Log {
         self.0.lock().unwrap().clone()
     }
 
-    /// Waits for a message with the prefix.
-    async fn wait(&self, prefix: &str) {
-        let res = timeout(Millis(5000), async {
-            while !self.get().iter().any(|m| m.starts_with(prefix)) {
+    /// Waits until the joined messages contain the text.
+    async fn wait(&self, text: &str) {
+        let res = timeout(Millis(10_000), async {
+            while !self.get().join(", ").contains(text) {
                 sleep(Millis(10)).await;
             }
         });
-        assert!(res.await.is_ok(), "no {prefix:?} in {:?}", self.get());
+        assert!(res.await.is_ok(), "no {text:?} in {:?}", self.get());
     }
 
     /// Runs a handler for `delay`, records its cancellation.
@@ -84,8 +84,14 @@ impl Log {
 struct Case {
     /// Packets sent at once after the connection is accepted.
     packets: &'static [Pkt],
-    /// The client closes the connection after the packets are sent.
-    close: bool,
+    /// What the client does after the packets are sent.
+    end: End,
+    /// Value of `set_handle_qos_after_disconnect()`.
+    handle_qos: Option<QoS>,
+    /// The log is complete 100 ms after these messages.
+    last: &'static str,
+    /// Publish handler waits for the client after the `publish` time.
+    waits: Option<Wait>,
     /// Time the handlers take.
     publish: Millis,
     subscribe: Millis,
@@ -99,10 +105,32 @@ struct Case {
     backpressure: Option<Millis>,
 }
 
+/// End of the client connection.
+#[derive(Clone, Copy, Debug)]
+enum End {
+    Open,
+    Close,
+    HalfClose,
+}
+
+/// Packet from the client a publish handler waits for.
+#[derive(Clone, Copy, Debug)]
+enum Wait {
+    Payload,
+    Ack,
+}
+
 /// Packet sent by the client.
 #[derive(Clone, Copy)]
 enum Pkt {
+    /// `QoS 0` publish.
     Publish,
+    /// `QoS 1` publish.
+    Publish1,
+    /// `QoS 0` publish with the first 100 bytes of its payload.
+    Partial,
+    /// Rest of this payload, sent 100 ms after the packets before it.
+    Rest,
     Subscribe,
     Disconnect,
 }
@@ -111,7 +139,10 @@ impl Default for Case {
     fn default() -> Self {
         Case {
             packets: &[Pkt::Disconnect],
-            close: true,
+            end: End::Close,
+            handle_qos: Some(QoS::ExactlyOnce),
+            last: "stop",
+            waits: None,
             publish: Millis::ZERO,
             subscribe: Millis::ZERO,
             disconnect: Millis(50),
@@ -124,12 +155,13 @@ impl Default for Case {
 
 /// Defines the server and the wire format of one protocol version.
 macro_rules! version {
-    ($ver:ident, ack: $ack:expr, accept: $accept:expr, connect: $connect:expr,
-     publish: $publish:expr, subscribe: $subscribe:expr) => {
+    ($ver:ident, ack: $ack:expr, accept: $accept:expr, connect: $connect:expr, connack: $connack:expr,
+     publish: $publish:expr, publish1: $publish1:expr, partial: $partial:expr,
+     subscribe: $subscribe:expr) => {
         mod $ver {
             use super::*;
             use ntex_mqtt::$ver::{
-                Connect, MqttServer, ProtocolMessage, ProtocolMessageAck, Publish,
+                Connect, MqttServer, ProtocolMessage, ProtocolMessageAck, Publish, Session, client,
             };
 
             /// Protocol service that is not ready for some time.
@@ -172,7 +204,7 @@ macro_rules! version {
                 }
             }
 
-            /// Runs the case until the stop message, returns the log.
+            /// Runs the case until its last messages, returns the log.
             pub(super) async fn run(case: Case) -> String {
                 let log = Log::default();
                 let log2 = log.clone();
@@ -181,16 +213,29 @@ macro_rules! version {
                     let log = log2.clone();
                     let (log_pub, log_ctl) = (log.clone(), log.clone());
 
-                    MqttServer::new(move |msg: Publish| {
-                        let log = log_pub.clone();
-                        async move {
+                    MqttServer::new(async move |con: &Session<St>| {
+                        let (log, sink) = (log_pub.clone(), con.sink().clone());
+                        Ok::<_, Infallible>(fn_service(async move |msg: Publish| {
                             log.run("publish", case.publish).await;
+                            match case.waits {
+                                None => (),
+                                Some(Wait::Payload) => {
+                                    log.add(format!(
+                                        "{} bytes",
+                                        msg.read_all().await.unwrap().len()
+                                    ));
+                                }
+                                Some(Wait::Ack) => {
+                                    let fut = sink.publish("t").send_at_least_once(Bytes::new());
+                                    log.add(format!("{:?}", fut.await.unwrap_err()));
+                                }
+                            }
                             if case.publish_err {
                                 Err(TestError)
                             } else {
                                 Ok($ack(msg))
                             }
-                        }
+                        }))
                     })
                     .protocol(factory(async move |_: &_| {
                         Ok::<_, Infallible>(Protocol {
@@ -235,7 +280,8 @@ macro_rules! version {
                         MqttServiceConfig::new()
                             .set_max_size(LARGE + 1024)
                             .set_max_receive(1)
-                            .set_handle_qos_after_disconnect(Some(QoS::ExactlyOnce)),
+                            .set_min_chunk_size(8)
+                            .set_handle_qos_after_disconnect(case.handle_qos),
                     ),
                 )
                 .start();
@@ -250,29 +296,89 @@ macro_rules! version {
                     log.0.lock().unwrap().clear();
                 }
 
+                let partial = $partial;
                 let mut data = Vec::new();
                 for pkt in case.packets {
+                    if matches!(pkt, Pkt::Rest) {
+                        io.write_all(&std::mem::take(&mut data)).unwrap();
+                        sleep(Millis(100)).await;
+                    }
                     data.extend_from_slice(match pkt {
                         Pkt::Publish => &$publish,
+                        Pkt::Publish1 => &$publish1,
+                        Pkt::Partial => &partial,
+                        Pkt::Rest => &[0; 900],
                         Pkt::Subscribe => &$subscribe,
                         Pkt::Disconnect => &[0xe0, 0],
                     });
                 }
                 io.write_all(&data).unwrap();
 
-                let io = if case.close {
-                    // the server receives the packets before the connection is closed
-                    sleep(Millis(100)).await;
-                    drop(io);
-                    None
-                } else {
-                    Some(io)
+                // the server receives the packets before the connection is closed
+                let io = match case.end {
+                    End::Open => Some(io),
+                    End::Close => {
+                        sleep(Millis(100)).await;
+                        drop(io);
+                        None
+                    }
+                    End::HalfClose => {
+                        sleep(Millis(100)).await;
+                        io.shutdown(Shutdown::Write).unwrap();
+                        Some(io)
+                    }
                 };
 
-                log.wait("stop").await;
-                // nothing is started after the stop message
+                log.wait(case.last).await;
+                // nothing is started after the last messages
                 sleep(Millis(100)).await;
-                drop(io);
+                if let Some(mut io) = io
+                    && case.backpressure.is_none()
+                {
+                    // PUBACK is the first response in cases that expect it
+                    let mut data = Vec::new();
+                    let _ = io.read_to_end(&mut data);
+                    if data.first() == Some(&0x40) {
+                        log.add("acked");
+                    }
+                }
+                log.get().join(", ")
+            }
+
+            /// Runs a client until the server closes the connection, 100 ms after it sent a
+            /// `QoS 0` publish. Returns the log.
+            pub(super) async fn run_client(handle_qos: Option<QoS>, publish: Millis) -> String {
+                let srv = TcpListener::bind("127.0.0.1:0").unwrap();
+                let addr = srv.local_addr().unwrap();
+                let server = std::thread::spawn(move || {
+                    let (mut io, _) = srv.accept().unwrap();
+                    assert_ne!(io.read(&mut [0; 64]).unwrap(), 0);
+                    io.write_all(&$connack).unwrap();
+                    io.write_all(&$publish).unwrap();
+                    std::thread::sleep(Duration::from_millis(100));
+                });
+
+                let cfg = SharedCfg::new("CLIENT")
+                    .add(MqttServiceConfig::new().set_handle_qos_after_disconnect(handle_qos))
+                    .build();
+                let client = Pipeline::new(cfg, client::MqttConnector::new())
+                    .call(client::Connect::new(addr).client_id("user"))
+                    .await
+                    .unwrap();
+
+                let log = Log::default();
+                let log2 = log.clone();
+                client
+                    .resource(
+                        "t",
+                        fn_service(async move |msg: Publish| {
+                            log2.run("publish", publish).await;
+                            Ok::<_, TestError>($ack(msg))
+                        }),
+                    )
+                    .start_default()
+                    .await;
+                server.join().unwrap();
                 log.get().join(", ")
             }
         }
@@ -283,7 +389,10 @@ version!(v3,
     ack: |_: Publish| (),
     accept: |msg: Connect| msg.ack(St, false),
     connect: [0x10, 13, 0, 4, b'M', b'Q', b'T', b'T', 4, 2, 0, 0, 0, 1, b'u'],
+    connack: [0x20, 2, 0, 0],
     publish: [0x30, 3, 0, 1, b't'],
+    publish1: [0x32, 5, 0, 1, b't', 0, 1],
+    partial: [&[0x30, 0xeb, 7, 0, 1, b't'][..], &[0; 100]].concat(),
     subscribe: [0x82, 6, 0, 2, 0, 1, b't', 0]
 );
 
@@ -291,16 +400,24 @@ version!(v5,
     ack: |msg: Publish| msg.ack(),
     accept: |msg: Connect| msg.ack(St),
     connect: [0x10, 14, 0, 4, b'M', b'Q', b'T', b'T', 5, 2, 0, 0, 0, 0, 1, b'u'],
+    connack: [0x20, 3, 0, 0, 0],
     publish: [0x30, 4, 0, 1, b't', 0],
+    publish1: [0x32, 6, 0, 1, b't', 0, 1, 0],
+    partial: [&[0x30, 0xec, 7, 0, 1, b't', 0][..], &[0; 100]].concat(),
     subscribe: [0x82, 7, 0, 2, 0, 0, 1, b't', 0]
 );
 
 /// Runs the case with both versions, with an open and a closed client connection.
 async fn check(case: Case, expected: &str) {
-    for close in [false, true] {
-        let case = Case { close, ..case };
-        assert_eq!(v3::run(case).await, expected, "v3, close: {close}");
-        assert_eq!(v5::run(case).await, expected, "v5, close: {close}");
+    check_ends(&[End::Open, End::Close], case, expected).await;
+}
+
+/// Runs the case with both versions and each end of the client connection.
+async fn check_ends(ends: &[End], case: Case, expected: &str) {
+    for &end in ends {
+        let case = Case { end, ..case };
+        assert_eq!(v3::run(case).await, expected, "v3, {end:?}");
+        assert_eq!(v5::run(case).await, expected, "v5, {end:?}");
     }
 }
 
@@ -354,7 +471,7 @@ async fn after_hanging_subscribe() {
 }
 
 /// STATEMENT: A disconnect queued behind publishes at the in-flight limit is handled before the
-/// stop message, running publish handlers do not delay it otherwise.
+/// stop message, running publish handlers do not delay it otherwise. They are cancelled by default.
 ///
 /// HOW:
 /// - Send two `PUBLISH` and a `DISCONNECT` at once, the publish handler never completes. The v3
@@ -365,6 +482,7 @@ async fn after_hanging_subscribe() {
 async fn after_hanging_publish() {
     let case = Case {
         packets: &[Pkt::Publish, Pkt::Publish, Pkt::Disconnect],
+        handle_qos: None,
         publish: HANGS,
         ..Case::default()
     };
@@ -455,4 +573,242 @@ async fn packets_after_disconnect() {
         ..Case::default()
     };
     check(case, "disconnect, disconnect done, stop").await;
+}
+
+/// STATEMENT: Publish handlers whose `QoS` is allowed by `set_handle_qos_after_disconnect()` can
+/// run longer than the io shutdown timeout after the stop message.
+///
+/// HOW:
+/// - Send `PUBLISH`, close or half-close the connection, the handler takes 1300 ms, the timeout is
+///   one second.
+/// - Send `PUBLISH` and `DISCONNECT` at once, with an open and a closed connection.
+/// - Assert the handler completes after the stop message in all cases.
+#[ntex::test]
+async fn allowed_publish_completes_after_stop() {
+    let case = Case {
+        packets: &[Pkt::Publish],
+        publish: Millis(1300),
+        last: "publish done",
+        ..Case::default()
+    };
+    let expected = "publish, stop, publish done";
+    check_ends(&[End::Close, End::HalfClose], case, expected).await;
+
+    let case = Case {
+        packets: &[Pkt::Publish, Pkt::Disconnect],
+        ..case
+    };
+    let expected = "publish, disconnect, disconnect done, stop, publish done";
+    check(case, expected).await;
+}
+
+/// STATEMENT: A running publish handler is cancelled after the stop message if its `QoS` is not
+/// allowed by `set_handle_qos_after_disconnect()`.
+///
+/// HOW:
+/// - Send a `QoS 0` publish with the default setting, and a `QoS 1` publish with `QoS 0` allowed,
+///   then close the connection. The handler takes 500 ms.
+/// - Assert it is cancelled within 100 ms after the stop message.
+#[ntex::test]
+async fn other_publish_is_cancelled_after_stop() {
+    for (packets, handle_qos) in [
+        (&[Pkt::Publish], None),
+        (&[Pkt::Publish1], Some(QoS::AtMostOnce)),
+    ] {
+        let case = Case {
+            packets,
+            handle_qos,
+            publish: Millis(500),
+            ..Case::default()
+        };
+        check_ends(&[End::Close], case, "publish, stop, publish cancelled").await;
+    }
+}
+
+/// STATEMENT: A publish that waits for a free slot is handled after the stop message if its `QoS`
+/// is allowed by `set_handle_qos_after_disconnect()`.
+///
+/// HOW:
+/// - Send two `PUBLISH` at once and close the connection, each handler takes 300 ms. The v3 server
+///   is limited to one publish at a time, v5 does not limit `QoS 0`.
+/// - Assert the second handler starts after the stop message in v3, and both complete.
+#[ntex::test]
+async fn queued_publish_completes_after_stop() {
+    let case = Case {
+        packets: &[Pkt::Publish, Pkt::Publish],
+        publish: Millis(300),
+        last: "publish done, publish done",
+        ..Case::default()
+    };
+    let log = v5::run(case).await;
+    assert_eq!(log, "publish, publish, stop, publish done, publish done");
+
+    let case = Case {
+        last: "publish done, publish, publish done",
+        ..case
+    };
+    let log = v3::run(case).await;
+    assert_eq!(log, "publish, stop, publish done, publish, publish done");
+}
+
+/// STATEMENT: A disconnect waits for allowed publishes in front of it without a time limit.
+///
+/// HOW:
+/// - Send two `PUBLISH` and a `DISCONNECT` at once. Each publish handler takes 2300 ms, more than
+///   two io shutdown timeouts, a disconnect that waits for other calls is dropped after that.
+/// - The v3 server is limited to one publish at a time. Assert the disconnect is handled once the
+///   second publish is started, and in v5 at once.
+/// - Replace the first publish by one that is not allowed. Assert the v3 server cancels it, and the
+///   disconnect still waits for the other one.
+#[ntex::test]
+async fn disconnect_waits_for_allowed_publish() {
+    let case = Case {
+        packets: &[Pkt::Publish, Pkt::Publish, Pkt::Disconnect],
+        publish: Millis(2300),
+        last: "stop, publish done",
+        ..Case::default()
+    };
+    assert_eq!(
+        v3::run(case).await,
+        "publish, publish done, publish, disconnect, disconnect done, stop, publish done"
+    );
+    assert_eq!(
+        v5::run(case).await,
+        "publish, publish, disconnect, disconnect done, stop, publish done, publish done"
+    );
+
+    let case = Case {
+        packets: &[Pkt::Publish1, Pkt::Publish, Pkt::Publish, Pkt::Disconnect],
+        handle_qos: Some(QoS::AtMostOnce),
+        ..case
+    };
+    assert_eq!(
+        v3::run(case).await,
+        "publish, publish cancelled, publish, publish done, publish, disconnect, \
+         disconnect done, stop, publish done"
+    );
+}
+
+/// STATEMENT: `set_handle_qos_after_disconnect()` does not apply to clients.
+///
+/// HOW:
+/// - Allow all publishes in the client, the server sends one and closes the connection 100 ms later.
+/// - The handler of the client takes 500 ms, assert it is cancelled.
+#[ntex::test]
+async fn client_publish_is_cancelled() {
+    let qos = Some(QoS::ExactlyOnce);
+    let expected = "publish, publish cancelled";
+    assert_eq!(v3::run_client(qos, Millis(500)).await, expected);
+    assert_eq!(v5::run_client(qos, Millis(500)).await, expected);
+}
+
+/// STATEMENT: An allowed publish is cancelled after the stop message if its payload is incomplete.
+///
+/// HOW:
+/// - Send the first part of a publish, close or half-close the connection. Assert the handler is
+///   cancelled.
+/// - Send a complete publish before it, its handler takes 500 ms. Assert only this one completes.
+///   The incomplete publish waits for a free slot in v3, assert its handler is not started.
+#[ntex::test]
+async fn incomplete_publish_is_cancelled_after_stop() {
+    let case = Case {
+        packets: &[Pkt::Partial],
+        publish: Millis(500),
+        ..Case::default()
+    };
+    let expected = "publish, stop, publish cancelled";
+    check_ends(&[End::Close, End::HalfClose], case, expected).await;
+
+    let case = Case {
+        packets: &[Pkt::Publish, Pkt::Partial],
+        last: "publish done",
+        ..case
+    };
+    assert_eq!(v3::run(case).await, "publish, stop, publish done");
+    assert_eq!(
+        v5::run(case).await,
+        "publish, publish, stop, publish cancelled, publish done"
+    );
+}
+
+/// STATEMENT: The handler of an allowed publish can read its payload after the stop message if all
+/// chunks are received.
+///
+/// HOW:
+/// - Send a payload of 1000 bytes in two parts and close the connection, the handler reads it after
+///   500 ms.
+/// - Repeat with a publish before it. It holds the only slot of the v3 server, the handler starts
+///   after the stop message and the chunks are waiting for it.
+/// - Assert the handlers read all bytes.
+#[ntex::test]
+async fn streamed_publish_completes_after_stop() {
+    let case = Case {
+        packets: &[Pkt::Partial, Pkt::Rest],
+        publish: Millis(500),
+        waits: Some(Wait::Payload),
+        last: "1000 bytes",
+        ..Case::default()
+    };
+    let expected = "publish, stop, publish done, 1000 bytes";
+    check_ends(&[End::Close, End::HalfClose], case, expected).await;
+
+    let case = Case {
+        packets: &[Pkt::Publish, Pkt::Partial, Pkt::Rest],
+        ..case
+    };
+    assert_eq!(
+        v3::run(case).await,
+        "publish, stop, publish done, 0 bytes, publish, publish done, 1000 bytes"
+    );
+}
+
+/// STATEMENT: A client that closed its sending side receives the ack of a publish that completes
+/// after the stop message, a client that sent `DISCONNECT` does not [MQTT-3.14.4-1].
+///
+/// HOW:
+/// - Send a `QoS 1` publish, then half-close the connection or send `DISCONNECT`. The handler takes
+///   1300 ms.
+/// - Read until the server closes the connection, assert `PUBACK` is received in the first case
+///   only.
+#[ntex::test]
+async fn ack_after_stop() {
+    let case = Case {
+        packets: &[Pkt::Publish1],
+        publish: Millis(1300),
+        last: "publish done",
+        ..Case::default()
+    };
+    let expected = "publish, stop, publish done, acked";
+    check_ends(&[End::HalfClose], case, expected).await;
+
+    let case = Case {
+        packets: &[Pkt::Publish1, Pkt::Disconnect],
+        ..case
+    };
+    let expected = "publish, disconnect, disconnect done, stop, publish done";
+    check_ends(&[End::Open], case, expected).await;
+}
+
+/// STATEMENT: A publish handler that waits for an ack fails once the connection ends, it does not
+/// wait forever.
+///
+/// HOW:
+/// - Let the handler send a `QoS 1` message before or after the stop message, the client does not
+///   acknowledge it.
+/// - Close or half-close the connection, assert the send fails with `Disconnected`.
+#[ntex::test]
+async fn ack_wait_fails_after_stop() {
+    for (publish, expected) in [
+        (Millis::ZERO, "publish, publish done, stop, Disconnected"),
+        (Millis(500), "publish, stop, publish done, Disconnected"),
+    ] {
+        let case = Case {
+            packets: &[Pkt::Publish],
+            publish,
+            waits: Some(Wait::Ack),
+            last: "Disconnected",
+            ..Case::default()
+        };
+        check_ends(&[End::Close, End::HalfClose], case, expected).await;
+    }
 }
