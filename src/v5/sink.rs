@@ -259,7 +259,8 @@ impl fmt::Debug for MqttSink {
 ///
 /// On a client sink, sending fails with [`EncodeError::QosNotSupported`] or
 /// [`EncodeError::RetainNotSupported`] if the server does not support the `QoS` or
-/// retained messages.
+/// retained messages, and with [`EncodeError::MalformedPacket`] if the properties
+/// contain subscription identifiers, only a server can send them.
 pub struct PublishBuilder {
     /// Connection state retained for encoding, send credit, and acknowledgement tracking.
     shared: Rc<MqttShared>,

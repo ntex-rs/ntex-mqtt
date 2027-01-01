@@ -51,6 +51,8 @@ pub struct PublishProperties {
     /// Response Topic property, the topic name for a response message.
     pub response_topic: Option<ByteString>,
     /// Subscription Identifier properties of the subscriptions matching this message.
+    ///
+    /// Only a server can send them.
     pub subscription_ids: Vec<NonZeroU32>,
 }
 
