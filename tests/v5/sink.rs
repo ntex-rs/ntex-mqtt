@@ -68,13 +68,16 @@ async fn test_sink_encoder_error_pub_qos1() {
 /// preventing a later client publish.
 ///
 /// HOW:
-/// - During the handshake, attempt a server publish with properties exceeding the client's
-///   30-byte packet maximum.
-/// - Assert `EncodeError::OverMaxPacketSize`, finish connecting, and assert a successful
-///   client QoS 1 publish.
+/// - Start a server publish during the handshake, with properties exceeding the client's 30-byte
+///   packet maximum.
+/// - Finish connecting, assert `EncodeError::OverMaxPacketSize` and a successful client QoS 1
+///   publish.
 #[ntex::test]
 async fn test_sink_encoder_error_pub_qos0() {
+    let result = Arc::new(Mutex::new(None));
+    let result2 = result.clone();
     let srv = server::test_server(async move |_| {
+        let result = result2.clone();
         MqttServer::new(async move |p: Publish| {
             sleep(Duration::from_millis(50)).await;
             Ok::<_, TestError>(p.ack())
@@ -95,13 +98,11 @@ async fn test_sink_encoder_error_pub_qos0() {
                     "ssssssssssssssssssssssssssssssssssss".into(),
                 ));
             });
-            let res = builder.send_at_most_once(Bytes::new()).await;
-            assert_eq!(
-                res,
-                Err(error::SendPacketError::Encode(
-                    error::EncodeError::OverMaxPacketSize
-                ))
-            );
+            let result = result.clone();
+            rt::spawn(async move {
+                let res = builder.send_at_most_once(Bytes::new()).await;
+                *result.lock().unwrap() = Some(res);
+            });
             Ok::<_, TestError>(con.ack(St))
         })
     });
@@ -124,6 +125,12 @@ async fn test_sink_encoder_error_pub_qos0() {
         .send_at_least_once(Bytes::new())
         .await;
     assert!(res.is_ok());
+    assert_eq!(
+        *result.lock().unwrap(),
+        Some(Err(error::SendPacketError::Encode(
+            error::EncodeError::OverMaxPacketSize
+        )))
+    );
 }
 
 /// STATEMENT: A server sink can publish successfully after a local QoS 1 encoding failure.

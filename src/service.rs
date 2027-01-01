@@ -310,24 +310,28 @@ mod tests {
         });
     }
 
-    /// Waits for both operations of [`wait_on_sink`] to fail.
-    async fn wait_failed(stage: &str, failed: &Cell<usize>) {
+    /// Waits for `count` operations to fail.
+    async fn wait_failed(stage: &str, failed: &Cell<usize>, count: usize) {
         let res = timeout(Millis(1000), async {
-            while failed.get() != 2 {
+            while failed.get() != count {
                 sleep(Millis(5)).await;
             }
         })
         .await;
-        assert!(res.is_ok(), "{stage}: {} of 2 sends failed", failed.get());
+        assert!(
+            res.is_ok(),
+            "{stage}: {} of {count} sends failed",
+            failed.get()
+        );
     }
 
     /// STATEMENT: Sends started by the handshake service fail if the handshake does not complete.
     ///
     /// HOW:
-    /// - Start a `QoS 1` publish and a readiness wait from the handshake service, both wait for the
-    ///   handshake.
+    /// - Start a `QoS 0` and a `QoS 1` publish and a readiness wait from the handshake service, all
+    ///   of them wait for the handshake.
     /// - Refuse the connection, return a service error, or drop the connection future.
-    /// - Assert that both operations fail.
+    /// - Assert that all operations fail.
     #[ntex::test]
     async fn failed_handshake_releases_sink() {
         for stage in ["refused", "error", "dropped"] {
@@ -336,6 +340,11 @@ mod tests {
             let server = crate::v3::MqttServer::new(async |_: crate::v3::Publish| Ok::<_, ()>(()))
                 .build(async move |msg: crate::v3::Connect| {
                     wait_on_sink(&msg.sink(), &failed2);
+                    let (sink, count) = (msg.sink(), failed2.clone());
+                    ntex::rt::spawn(async move {
+                        let res = sink.publish("test").send_at_most_once(Bytes::new()).await;
+                        count.set(count.get() + usize::from(res.is_err()));
+                    });
                     sleep(Millis(25)).await;
                     assert_eq!(failed2.get(), 0);
                     match stage {
@@ -353,7 +362,7 @@ mod tests {
             let res = timeout(Millis(250), pipeline.call(((), io))).await;
             assert_eq!(res.is_err(), stage == "dropped");
             assert!(!matches!(res, Ok(Ok(()))));
-            wait_failed(stage, &failed).await;
+            wait_failed(stage, &failed, 3).await;
         }
     }
 
@@ -400,7 +409,7 @@ mod tests {
             let res = timeout(Millis(250), pipeline.call(((), io))).await;
             assert_eq!(res.is_err(), stage == "running");
             assert!(!matches!(res, Ok(Ok(()))));
-            wait_failed(stage, &failed).await;
+            wait_failed(stage, &failed, 2).await;
         }
     }
 }

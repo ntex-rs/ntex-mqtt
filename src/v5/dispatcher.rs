@@ -674,8 +674,8 @@ impl<C> Inner<C> {
 
     /// Dispatches a protocol message and releases its nonzero identifier on success.
     ///
-    /// Service errors disable the sink and fail its payload; disconnect results
-    /// close sink operations and suppress duplicate disconnect packets.
+    /// Service errors disable the sink and fail its payload. Disconnect results send
+    /// `DISCONNECT`, unless one was sent or received, and close the connection.
     async fn control_pkt<St, T, E>(
         &self,
         pkt: ProtocolMessage,
@@ -700,22 +700,20 @@ impl<C> Inner<C> {
         };
 
         let response = match result.packet {
-            Pkt::Packet(pkt) => Ok(Some(pkt)),
+            Pkt::Packet(pkt) => Some(pkt),
             Pkt::Disconnect(pkt) => {
-                if self.sink.is_disconnect_sent() {
-                    Ok(None)
-                } else {
-                    Ok(Some(codec::Packet::from(pkt)))
-                }
+                // a response is dropped once the io is closed
+                self.sink.close(Some(pkt));
+                None
             }
-            Pkt::None => Ok(None),
+            Pkt::None => None,
         };
 
         if result.disconnect {
             self.sink.drop_sink(true);
             self.sink.drop_payload(&PayloadError::Service);
         }
-        response
+        Ok(response)
     }
 }
 

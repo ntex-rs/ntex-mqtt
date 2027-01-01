@@ -355,6 +355,8 @@ where
                 }
             }
             Decoded::Packet(Packet::Disconnect(pkt), size) => {
+                self.inner.sink.set_disconnect_recv();
+
                 if pkt.session_expiry_interval_secs.is_some() {
                     Err(SpecViolation::Disconnect_3_14_2_21.into())
                 } else {
@@ -477,6 +479,9 @@ impl<C> Inner<C> {
     }
 
     /// Apply a protocol response and update the optional nonzero publish identifier.
+    ///
+    /// Disconnect results send `DISCONNECT`, unless one was sent or received, and close
+    /// the connection.
     async fn control_pkt<St, T, E>(
         &self,
         pkt: ProtocolMessage,
@@ -507,21 +512,19 @@ impl<C> Inner<C> {
         };
 
         let response = match result.packet {
-            Pkt::Packet(pkt) => Ok(Some(pkt)),
+            Pkt::Packet(pkt) => Some(pkt),
             Pkt::Disconnect(pkt) => {
-                if self.sink.is_disconnect_sent() {
-                    Ok(None)
-                } else {
-                    Ok(Some(codec::Packet::from(pkt)))
-                }
+                // a response is dropped once the io is closed
+                self.sink.close(Some(pkt));
+                None
             }
-            Pkt::None => Ok(None),
+            Pkt::None => None,
         };
         if result.disconnect {
             self.sink.drop_payload(&PayloadError::Service);
             self.sink.drop_sink(true);
         }
-        response
+        Ok(response)
     }
 }
 
@@ -564,42 +567,6 @@ mod tests {
             create_dispatcher(shared.clone(), publish, control, max_receive, cfg.get()),
         );
         (io, shared, disp)
-    }
-
-    /// STATEMENT: A disconnect requested by the client protocol handler is suppressed after a peer disconnect.
-    ///
-    /// HOW:
-    /// - Deliver a broker `DISCONNECT` and let its protocol handler request another disconnect.
-    /// - Verify the handler observes the broker reason, the dispatcher returns no response, and the sink is closed.
-    #[ntex::test]
-    async fn test_peer_disconnect_suppresses_reply() {
-        let called = Rc::new(Cell::new(false));
-        let observed = called.clone();
-        let (_io, shared, disp) = dispatcher(
-            MqttServiceConfig::new(),
-            fn_service(async |p: Publish| Ok(Either::Right(p.ack()))),
-            fn_service(move |msg: ProtocolMessage| {
-                let ProtocolMessage::Disconnect(msg) = msg else {
-                    panic!("expected broker disconnect");
-                };
-                assert_eq!(
-                    msg.packet().reason_code,
-                    DisconnectReasonCode::ServerShuttingDown
-                );
-                observed.set(true);
-                async { Ok(crate::v5::disconnect("already disconnected")) }
-            }),
-            16,
-        );
-        let pkt = codec::Disconnect::new(DisconnectReasonCode::ServerShuttingDown);
-        assert_eq!(
-            disp.call(Decoded::Packet(Packet::from(pkt), 2))
-                .await
-                .unwrap(),
-            None
-        );
-        assert!(called.get());
-        assert!(!shared.is_active());
     }
 
     /// STATEMENT: Incoming publish and response topics reject MQTT wildcard characters.

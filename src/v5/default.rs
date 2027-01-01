@@ -176,9 +176,13 @@ where
 
         match ctx.call(&self.svc, req).await {
             Ok(Some(val)) => {
-                if (proto_error || !self.shared.is_disconnect_recv())
-                    && !self.shared.is_disconnect_sent()
-                {
+                // only a DISCONNECT claims the marker, a later one must still be sent
+                let sent = if matches!(val, Encoded::Packet(codec::Packet::Disconnect(_))) {
+                    self.shared.is_disconnect_sent()
+                } else {
+                    self.shared.is_disconnect_claimed()
+                };
+                if !sent && (proto_error || !self.shared.is_disconnect_recv()) {
                     Ok(Some(val))
                 } else {
                     Ok(None)
@@ -215,7 +219,7 @@ mod tests {
 
     use ntex_bytes::Bytes;
     use ntex_io::{Io, IoConfig, testing::IoTest};
-    use ntex_service::{Pipeline, cfg::SharedCfg};
+    use ntex_service::{Pipeline, cfg::SharedCfg, fn_service};
     use ntex_util::future::lazy;
 
     use super::*;
@@ -291,6 +295,54 @@ mod tests {
         assert!(sink.is_ready());
         svc.call(Control::<bool>::wr(true)).await.unwrap();
         assert!(sink.is_ready());
+    }
+
+    /// STATEMENT: Only a `DISCONNECT` returned by the control service counts as a sent one.
+    ///
+    /// HOW:
+    /// - Return `PingResponse` for a backpressure event and no packet for a stop.
+    /// - Assert that the response is passed on and a handler error still sends the default `DISCONNECT`.
+    /// - Assert that the response is dropped after that, and after a `DISCONNECT` from the peer.
+    #[ntex::test]
+    async fn test_control_response_before_disconnect() {
+        let io = Io::new(IoTest::create().0, SharedCfg::new("test"));
+        let create = || {
+            let shared = Rc::new(MqttShared::new(
+                io.get_ref(),
+                codec::Codec::new(),
+                Rc::default(),
+            ));
+            let svc = fn_service(async |msg: Control<()>| {
+                Ok::<_, ()>(match msg {
+                    Control::WrBackpressure(_) => {
+                        Some(Encoded::Packet(codec::Packet::PingResponse))
+                    }
+                    Control::Stop(_) => None,
+                })
+            });
+            let svc = Pipeline::new((), ControlService::<_, ()>::new(svc, shared.clone()));
+            (shared, svc)
+        };
+
+        let (_shared, svc) = create();
+        assert!(matches!(
+            svc.call(Control::wr(true)).await,
+            Ok(Some(Encoded::Packet(codec::Packet::PingResponse)))
+        ));
+        let Ok(Some(Encoded::Packet(codec::Packet::Disconnect(pkt)))) =
+            svc.call(Control::err(())).await
+        else {
+            panic!("expected DISCONNECT");
+        };
+        assert_eq!(
+            pkt.reason_code,
+            codec::DisconnectReasonCode::ImplementationSpecificError
+        );
+        assert!(matches!(svc.call(Control::wr(true)).await, Ok(None)));
+
+        let (shared, svc) = create();
+        shared.set_disconnect_recv();
+        assert!(matches!(svc.call(Control::wr(true)).await, Ok(None)));
     }
 
     /// STATEMENT: Shutting down the MQTT control adapter awaits shutdown of its wrapped service.

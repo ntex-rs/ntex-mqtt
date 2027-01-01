@@ -39,9 +39,11 @@ impl ProtocolMessage {
     }
 
     /// Build a dispatcher response that sends the provided `Disconnect` and closes the connection.
+    ///
+    /// The packet is not sent if a `Disconnect` was already sent or received.
     pub fn disconnect(&self, pkt: codec::Disconnect) -> ProtocolMessageAck {
         ProtocolMessageAck {
-            packet: Pkt::Packet(codec::Packet::from(pkt)),
+            packet: Pkt::Disconnect(pkt),
             disconnect: true,
         }
     }

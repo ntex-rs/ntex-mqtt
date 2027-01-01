@@ -91,7 +91,7 @@ impl ProtocolMessage {
         ProtocolMessage::Disconnect(Disconnect(pkt, size))
     }
 
-    /// Requests a normal disconnect, sending `DISCONNECT` unless one was already sent.
+    /// Requests a normal disconnect, sending `DISCONNECT` unless one was sent or received.
     pub fn disconnect(&self) -> ProtocolMessageAck {
         let pkt = codec::Disconnect {
             reason_code: codec::DisconnectReasonCode::NormalDisconnection,
@@ -108,7 +108,7 @@ impl ProtocolMessage {
 
     /// Requests disconnection with the supplied `DISCONNECT` packet.
     ///
-    /// The dispatcher suppresses the packet if a disconnect was already sent.
+    /// The packet is not sent if a `DISCONNECT` was already sent or received.
     pub fn disconnect_with(&self, pkt: codec::Disconnect) -> ProtocolMessageAck {
         ProtocolMessageAck {
             packet: Pkt::Disconnect(pkt),

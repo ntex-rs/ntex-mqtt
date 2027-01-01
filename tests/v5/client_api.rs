@@ -526,6 +526,80 @@ async fn test_client_protocol_message() {
     wait_until(|| !sink.is_open()).await;
 }
 
+/// STATEMENT: `DISCONNECT` returned by a client protocol handler is sent before the connection
+/// closes, unless the server already sent one.
+///
+/// HOW:
+/// - Return `ProtocolMessage::disconnect` for every message.
+/// - Send a publish or a `DISCONNECT` from a raw server and record the packets of the client.
+/// - Assert the returned packet for the publish and no packet for the `DISCONNECT`. Assert that
+///   `is_disconnect_recv` is `true` only for the latter.
+#[ntex::test]
+async fn test_client_protocol_disconnect() {
+    let reply = codec::Disconnect::new(codec::DisconnectReasonCode::UnspecifiedError);
+
+    for peer_disconnect in [false, true] {
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let closed = Arc::new(AtomicBool::new(false));
+        let (log2, closed2) = (log.clone(), closed.clone());
+
+        let srv = server::test_server(async move |_| {
+            let (log, closed) = (log2.clone(), closed2.clone());
+            fn_service(async move |io: ntex::io::Io| {
+                let codec = codec::Codec::default();
+                io.recv(&codec).await.unwrap();
+                let ack = codec::ConnectAck::default();
+                io.send(Encoded::Packet(Packet::ConnectAck(Box::new(ack))), &codec)
+                    .await
+                    .unwrap();
+                let pkt = if peer_disconnect {
+                    Encoded::Packet(
+                        codec::Disconnect::new(codec::DisconnectReasonCode::ServerShuttingDown)
+                            .into(),
+                    )
+                } else {
+                    Encoded::Publish(pkt_publish(), None)
+                };
+                io.send(pkt, &codec).await.unwrap();
+
+                while let Ok(Some(res)) = io.recv(&codec).await {
+                    log.lock().unwrap().push(packet(res));
+                }
+                closed.store(true, Relaxed);
+                Ok::<_, ()>(())
+            })
+        });
+
+        let client = connect_client(srv.addr()).await;
+        let sink = client.sink();
+        let called = Rc::new(Cell::new(0));
+        let (called2, reply2) = (called.clone(), reply.clone());
+        rt::spawn(
+            client.start(fn_service(async move |msg: client::ProtocolMessage| {
+                if let client::ProtocolMessage::Disconnect(ref msg) = msg {
+                    assert_eq!(
+                        msg.packet().reason_code,
+                        codec::DisconnectReasonCode::ServerShuttingDown
+                    );
+                }
+                called2.set(called2.get() + 1);
+                Ok::<_, ()>(msg.disconnect(reply2.clone()))
+            })),
+        );
+
+        wait_until(|| closed.load(Relaxed)).await;
+        assert_eq!(called.get(), 1);
+        assert!(!sink.is_open());
+        assert_eq!(sink.is_disconnect_recv(), peer_disconnect);
+        let expected = if peer_disconnect {
+            Vec::new()
+        } else {
+            vec![Packet::from(reply.clone())]
+        };
+        assert_eq!(*log.lock().unwrap(), expected);
+    }
+}
+
 /// STATEMENT: The client handler of a server `DISCONNECT` is not cancelled and completes before
 /// the stop message.
 ///

@@ -1431,6 +1431,42 @@ mod tests {
         assert!(client.read_any().ends_with(b"cd\x32\x05\x00\x01c\x00\x01"));
     }
 
+    /// STATEMENT: A disconnect is reported to the publish callback only for nonblocking publishes.
+    ///
+    /// HOW:
+    /// - Send a nonblocking publish and drop the future of an awaited `QoS 1` publish.
+    /// - Deliver `PublishReceived` to a `QoS 2` publish after its future is dropped, and to another one that returns
+    ///   its `PublishReceived`, which is dropped too.
+    /// - Close the sink and assert one cancellation, for the nonblocking publish.
+    #[ntex::test]
+    async fn test_publish_ack_cb_skips_awaited() {
+        let (_client, _io, shared, sink) = setup(4);
+        let calls = Rc::new(std::cell::RefCell::new(Vec::new()));
+        let calls2 = calls.clone();
+        sink.publish_ack_cb(move |id, cancelled| {
+            calls2.borrow_mut().push((id.get(), cancelled));
+        });
+
+        sink.publish("a")
+            .send_at_least_once_no_block(Bytes::new())
+            .unwrap();
+        let mut f = Box::pin(sink.publish("a").send_at_least_once(Bytes::new()));
+        assert!(is_pending(&mut f).await);
+        drop(f);
+        let mut f = Box::pin(sink.publish("a").send_exactly_once(Bytes::new()));
+        assert!(is_pending(&mut f).await);
+        drop(f);
+        assert_eq!(shared.pkt_ack(rec(3)), Ok(()));
+        let mut f = Box::pin(sink.publish("a").send_exactly_once(Bytes::new()));
+        assert!(is_pending(&mut f).await);
+        assert_eq!(shared.pkt_ack(rec(4)), Ok(()));
+        drop(f.await.unwrap());
+        assert_eq!(sink.credit(), 0);
+
+        sink.close();
+        assert_eq!(*calls.borrow(), [(1, true)]);
+    }
+
     /// STATEMENT: Dropping a `QoS 2` send future still releases the publish and eventually frees its identifier and credit.
     ///
     /// HOW:

@@ -521,6 +521,7 @@ mod tests {
             true,
             Rc::default(),
         ));
+        shared.set_cap(16);
         let sink = MqttSink::new(shared.clone());
         (client, io, shared, sink)
     }

@@ -69,7 +69,8 @@ impl<St> Connect<St> {
     /// Returns a handle to the connection sink.
     ///
     /// Send credits are initialized only after the connect service accepts the handshake.
-    /// `QoS 1` and `QoS 2` sends wait until then, they fail if the handshake does not complete.
+    /// Publishes wait until then, they fail if the handshake does not complete. Do not await
+    /// them in the connect service, it would never finish.
     pub fn sink(&self) -> MqttSink {
         MqttSink::new(self.shared.clone())
     }

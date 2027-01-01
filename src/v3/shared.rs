@@ -94,7 +94,8 @@ bitflags::bitflags! {
 pub struct MqttShared {
     /// Connection handle used to encode packets, wait for writes, and close transport.
     io: IoRef,
-    /// Maximum number of outstanding acknowledgment flows allowed for sends.
+    /// Maximum number of outstanding acknowledgment flows allowed for sends, zero until
+    /// the handshake is accepted.
     cap: Cell<usize>,
     /// Acknowledgment tracking for this connection.
     queues: RefCell<MqttSharedQueues>,
@@ -247,6 +248,7 @@ impl MqttShared {
     ///
     /// Returns `false` if the connection closes or the write-readiness wait fails.
     ///
+    /// Waits for the handshake, nothing can be sent before CONNACK [MQTT-3.2.0-1].
     /// Waits for an outgoing streaming payload to complete, packets cannot
     /// interleave with it, and for the write buffer to drain to the release
     /// threshold of write backpressure.
@@ -255,7 +257,8 @@ impl MqttShared {
             if !self.is_active() {
                 return false;
             }
-            if self.is_streaming() {
+            // the limit is never zero after the handshake
+            if self.cap.get() == 0 || self.is_streaming() {
                 self.io.waiter(STREAM_TAG).await;
                 continue;
             }
@@ -403,10 +406,14 @@ impl MqttShared {
         }
     }
 
-    /// Updates send capacity and grants newly available credit to the queue head.
+    /// Sets send capacity once the handshake is accepted and starts waiting publishes.
+    ///
+    /// The caller must encode CONNACK without awaiting, `cap` must not be zero.
     pub(super) fn set_cap(&self, cap: usize) {
         self.cap.set(cap);
         self.grant(&self.queues.borrow());
+        // `QoS 0` publishes waiting for the handshake
+        self.io.wake(STREAM_TAG);
     }
 
     /// Installs the callback for nonblocking publish acks and disconnect notifications.
@@ -488,8 +495,9 @@ impl MqttShared {
         self.send_queue.borrow_mut().close();
 
         if let Some(cb) = self.on_publish_ack.take() {
-            for (idx, (tx, _)) in queues.inflight.drain() {
-                if tx.is_none() {
+            for (idx, (tx, tp)) in queues.inflight.drain() {
+                // a released `QoS 2` publish has no sender either
+                if tx.is_none() && matches!(tp, AckType::Publish) {
                     (*cb)(idx, true);
                 }
             }
@@ -1138,6 +1146,7 @@ mod tests {
             SharedCfg::new("test").add(IoConfig::new().set_write_backpressure(64 * 1024)),
         );
         let shared = MqttShared::new(io.get_ref(), codec::Codec::default(), true, Rc::default());
+        shared.set_cap(1);
         io.encode_slice(&vec![0; 128 * 1024]).unwrap();
         assert!(io.is_wr_backpressure());
         let mut readiness = pin!(shared.wait_publish_ready());
