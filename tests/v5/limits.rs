@@ -116,8 +116,10 @@ async fn test_keepalive() {
 /// HOW:
 /// - Request a ten-second client keep-alive and assert the server advertises its two-second
 ///   override.
-/// - Send two publishes half a second apart without automatic client pings.
-/// - Check that the timeout flag is initially unset and becomes set after the longer idle wait.
+/// - Send four publishes one second apart without automatic client pings, longer than the
+///   three seconds after which an idle connection is closed.
+/// - Check that the timeout is not reported 1.5 seconds after the last publish and is reported
+///   later, before the fifteen seconds of the requested keep-alive.
 #[ntex::test]
 async fn test_keepalive2() {
     let ka = Arc::new(AtomicBool::new(false));
@@ -163,7 +165,10 @@ async fn test_keepalive2() {
     };
     assert_eq!(ack.server_keepalive_sec, Some(2));
 
-    for id in 1..=2 {
+    for id in 1..=4 {
+        if id > 1 {
+            sleep(Duration::from_secs(1)).await;
+        }
         io.send(
             Encoded::Publish(
                 codec::Publish {
@@ -177,14 +182,12 @@ async fn test_keepalive2() {
         .await
         .unwrap();
         let _ = io.recv(&codec).await.unwrap().unwrap();
-        sleep(Duration::from_millis(500)).await;
     }
 
     // closed after 1.5 times of the server keep-alive
     sleep(Duration::from_millis(1500)).await;
     assert!(!ka.load(Relaxed));
-    sleep(Duration::from_millis(2500)).await;
-    assert!(ka.load(Relaxed));
+    wait_until(|| ka.load(Relaxed)).await;
 }
 
 /// STATEMENT: An incomplete frame triggers the configured frame-read timeout.

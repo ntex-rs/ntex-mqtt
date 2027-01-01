@@ -815,33 +815,44 @@ mod tests {
         use DisconnectReasonCode as R;
         use SpecViolation as S;
 
-        for (spec, reason) in [
-            (S::PacketId_2_2_1_3_Pub, R::ProtocolError),
-            (S::PacketId_2_2_1_3_Sub, R::ProtocolError),
-            (S::PacketId_2_2_1_3_Unsub, R::ProtocolError),
-            (S::Connect_3_1_2_26, R::TopicAliasInvalid),
-            (S::Connack_3_2_2_11, R::QosNotSupported),
-            (S::Connack_3_2_2_14, R::RetainNotSupported),
-            (S::Connack_3_2_2_17, R::TopicAliasInvalid),
-            (
-                S::Connack_3_2_2_3_12,
-                R::SubscriptionIdentifiersNotSupported,
-            ),
-            (S::Pub_3_3_2_2, R::ProtocolError),
-            (S::Pub_3_3_2_14, R::ProtocolError),
-            (S::Pub_3_3_4_6, R::ProtocolError),
-            (S::Pub_3_3_4_7, R::ReceiveMaximumExceeded),
-            (S::Pub_3_3_4_9, R::ReceiveMaximumExceeded),
-            (S::Subs_4_7_1, R::ProtocolError),
-            (S::Subs_4_8_2, R::ProtocolError),
-            (S::Subs_3_8_3_4, R::ProtocolError),
-            (S::Will_4_7_3_1, R::ProtocolError),
-            (S::Will_4_7_0_1, R::ProtocolError),
-            (S::Will_3_3_2_14, R::ProtocolError),
-            (S::Will_3_2_2_12, R::QosNotSupported),
-            (S::Will_3_2_2_13, R::RetainNotSupported),
-            (S::Disconnect_3_14_2_21, R::ProtocolError),
-            (S::Disconnect_3_14_2_22, R::ProtocolError),
+        /// Lists violations and their reasons, does not compile if one is missing
+        macro_rules! violations {
+            ($($name:ident => $reason:ident,)+) => {{
+                let _ = |spec: S| match spec {
+                    $(S::$name)|+ => (),
+                };
+                [$((S::$name, R::$reason)),+]
+            }};
+        }
+
+        for (spec, reason) in violations![
+            PacketId_2_2_1_3_Pub => ProtocolError,
+            PacketId_2_2_1_3_Sub => ProtocolError,
+            PacketId_2_2_1_3_Unsub => ProtocolError,
+            Connack_3_2_2_4 => ProtocolError,
+            Connack_3_2_2_16 => ProtocolError,
+            Connect_3_1_2_26 => TopicAliasInvalid,
+            Connack_3_2_2_11 => QosNotSupported,
+            Connack_3_2_2_14 => RetainNotSupported,
+            Connack_3_2_2_17 => TopicAliasInvalid,
+            Connack_3_2_2_3_12 => SubscriptionIdentifiersNotSupported,
+            Pub_3_3_2_2 => ProtocolError,
+            Pub_3_3_2_14 => ProtocolError,
+            Pub_3_3_4_6 => ProtocolError,
+            Pub_3_3_4_7 => ReceiveMaximumExceeded,
+            Pub_3_3_4_9 => ReceiveMaximumExceeded,
+            Subs_4_7_1 => ProtocolError,
+            Subs_4_8_2 => ProtocolError,
+            Subs_3_8_3_4 => ProtocolError,
+            Suback_3_8_4_6 => ProtocolError,
+            Unsuback_3_11_3_2 => ProtocolError,
+            Will_4_7_3_1 => ProtocolError,
+            Will_4_7_0_1 => ProtocolError,
+            Will_3_3_2_14 => ProtocolError,
+            Will_3_2_2_12 => QosNotSupported,
+            Will_3_2_2_13 => RetainNotSupported,
+            Disconnect_3_14_2_21 => ProtocolError,
+            Disconnect_3_14_2_22 => ProtocolError,
         ] {
             let MqttProtocolError::ProtocolViolation(err) = MqttProtocolError::spec(spec) else {
                 unreachable!()

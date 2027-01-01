@@ -299,25 +299,29 @@ mod tests {
     /// STATEMENT: Handshake requests and responses provide useful debug output.
     ///
     /// HOW:
-    /// - Wrap a default `CONNECT` in an in-memory transport and check nonempty debug output.
-    /// - Accept it with application state and check the response names `ConnectAck` and `keepalive`.
+    /// - Format a `Connect` and verify the output contains the client id of the packet.
+    /// - Accept it with a keep-alive and a send limit and verify both values in the output.
     #[ntex::test]
     async fn test_debug() {
         let io = Io::new(IoTest::create().0, SharedCfg::new("test"));
         let codec_v5 = codec::Codec::new();
         let shared = Rc::new(MqttShared::new(io.get_ref(), codec_v5, Rc::default()));
-        let connect = Box::new(codec::Connect::default());
+        let connect = Box::new(codec::Connect {
+            client_id: "debug-client".into(),
+            ..Default::default()
+        });
         let h = Connect::new(connect, 0, IoBoxed::from(io), (), shared);
 
         // Connect delegates to the Connect packet
         let dbg = format!("{h:?}");
-        assert_ne!(dbg, "");
+        assert!(dbg.contains("debug-client"), "{dbg}");
 
         // ConnectAck
-        let ack = h.ack(42u32);
+        let ack = h.ack(42u32).keep_alive(33).max_send(Some(7));
         let dbg = format!("{ack:?}");
-        assert!(dbg.contains("ConnectAck"));
-        assert!(dbg.contains("keepalive"));
+        assert!(dbg.contains("ConnectAck"), "{dbg}");
+        assert!(dbg.contains("keepalive: Some(33)"), "{dbg}");
+        assert!(dbg.contains("max_send: Some(7)"), "{dbg}");
     }
 
     /// STATEMENT: Keep-alive timeouts round up a 20% allowance and saturate at `u16::MAX`.

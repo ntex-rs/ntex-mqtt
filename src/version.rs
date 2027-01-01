@@ -79,7 +79,8 @@ mod tests {
     /// STATEMENT: Version detection distinguishes supported levels, malformed prefixes, and incomplete input.
     ///
     /// HOW:
-    /// - Decode CONNECT prefixes with invalid names, unsupported levels, and valid v3.1.1 or v5 levels.
+    /// - Decode CONNECT prefixes with an invalid name length, an invalid name, unsupported levels,
+    ///   and valid v3.1.1 or v5 levels.
     /// - Check partial prefixes return `None` and a non-CONNECT packet returns `UnsupportedPacketType`.
     #[test]
     fn test_decode_connect_packets() {
@@ -87,6 +88,12 @@ mod tests {
             b"\x10\x7f\x7f\x00\x04MQTT\x06\xC0\x00\x3C\x00\x0512345\x00\x04user\x00\x04pass"
                 .as_ref(),
         );
+        assert_eq!(
+            Err(DecodeError::InvalidProtocol),
+            VersionCodec.decode(&mut buf)
+        );
+
+        let mut buf = BytesMut::from(b"\x10\x0c\x00\x04MQTX\x04\x02\x00\x3C\x00\x00".as_ref());
         assert_eq!(
             Err(DecodeError::InvalidProtocol),
             VersionCodec.decode(&mut buf)

@@ -313,24 +313,28 @@ mod tests {
     /// STATEMENT: Handshake debug formatting exposes packet and acknowledgment metadata.
     ///
     /// HOW:
-    /// - Format a newly created `Connect` and verify the output is nonempty.
-    /// - Acknowledge it with application state and verify its debug output names `ConnectAck` and `session_present`.
+    /// - Format a `Connect` and verify the output contains the client id of the packet.
+    /// - Acknowledge it with a session and a send limit and verify both values in the output.
     #[ntex::test]
     async fn test_debug() {
         let io = Io::new(IoTest::create().0, SharedCfg::new("test"));
         let codec = mqtt::Codec::default();
         let shared = Rc::new(MqttShared::new(io.get_ref(), codec, false, Rc::default()));
-        let connect = Box::new(mqtt::Connect::default());
+        let connect = Box::new(mqtt::Connect {
+            client_id: "debug-client".into(),
+            ..Default::default()
+        });
         let h = Connect::new(connect, 0, IoBoxed::from(io), (), shared);
 
         // Handshake delegates to the Connect packet
         let dbg = format!("{h:?}");
-        assert_ne!(dbg, "");
+        assert!(dbg.contains("debug-client"), "{dbg}");
 
         // HandshakeAck
-        let ack = h.ack(42u32, false);
+        let ack = h.ack(42u32, true).max_send(Some(7));
         let dbg = format!("{ack:?}");
-        assert!(dbg.contains("ConnectAck"));
-        assert!(dbg.contains("session_present"));
+        assert!(dbg.contains("ConnectAck"), "{dbg}");
+        assert!(dbg.contains("session_present: true"), "{dbg}");
+        assert!(dbg.contains("max_send: Some(7)"), "{dbg}");
     }
 }

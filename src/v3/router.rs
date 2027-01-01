@@ -223,11 +223,12 @@ mod tests {
         }
     }
 
-    /// STATEMENT: Router shutdown reaches both resource handlers and the default handler.
+    /// STATEMENT: Router shutdown reaches resource handlers and the default handler.
     ///
     /// HOW:
-    /// - Create a session router with two handlers sharing a shutdown counter.
-    /// - Shut down the pipeline and assert the counter records two shutdown calls.
+    /// - Create a session router with two resources and a default handler, each with its own
+    ///   shutdown counter.
+    /// - Shut down the pipeline and assert that each handler is shut down once.
     #[ntex::test]
     async fn test_shutdown() {
         use ntex_io::{Io, testing::IoTest};
@@ -245,21 +246,19 @@ mod tests {
         ));
         let ses = Session::new((), MqttSink::new(shared), io.shared());
 
-        let count = Rc::new(std::cell::Cell::new(0));
-        let c1 = count.clone();
-        let c2 = count.clone();
-        let factory = Router::new(fn_factory(async move |_: &Session<()>| {
-            Ok::<_, Failure>(Tracked(c1.clone()))
-        }))
-        .resource(
-            "topic",
-            fn_factory(async move |_: &Session<()>| Ok::<_, Failure>(Tracked(c2.clone()))),
-        )
-        .into_factory();
+        let counters: [Rc<std::cell::Cell<usize>>; 3] = Default::default();
+        let handler = |idx: usize| {
+            let counter = counters[idx].clone();
+            fn_factory(async move |_: &Session<()>| Ok::<_, Failure>(Tracked(counter.clone())))
+        };
+        let factory = Router::new(handler(0))
+            .resource("topic1", handler(1))
+            .resource("topic2", handler(2))
+            .into_factory();
 
         let svc = Pipeline::new(ses.clone(), factory.create(&ses).await.unwrap());
         svc.shutdown().await;
-        assert_eq!(count.get(), 2);
+        assert_eq!(counters.each_ref().map(|c| c.get()), [1, 1, 1]);
     }
 
     /// STATEMENT: Topic routing populates path captures and propagates fallback errors on misses.

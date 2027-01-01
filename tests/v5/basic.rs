@@ -4,12 +4,20 @@ use super::*;
 ///
 /// HOW:
 /// - Start an acknowledging server and the default client dispatcher.
-/// - Send QoS 1 messages to `test` and `#`; assert success for the former and an error for the
-///   latter.
+/// - Send QoS 1 messages to `test` and `#`; assert success for the former and an encoding error
+///   for the latter.
+/// - Assert the sink is still open and the server handled only the valid publish.
 #[ntex::test]
 async fn test_simple() -> std::io::Result<()> {
-    let srv = server::test_server(async |_| {
-        MqttServer::new(async |p: Publish| Ok::<_, TestError>(p.ack())).build(connect)
+    let topics = Arc::new(Mutex::new(Vec::new()));
+    let topics2 = topics.clone();
+    let srv = server::test_server(async move |_| {
+        let topics = topics2.clone();
+        MqttServer::new(async move |p: Publish| {
+            topics.lock().unwrap().push(p.publish_topic().to_string());
+            Ok::<_, TestError>(p.ack())
+        })
+        .build(connect)
     });
 
     // connect to server
@@ -29,7 +37,14 @@ async fn test_simple() -> std::io::Result<()> {
         .publish(ByteString::from_static("#"))
         .send_at_least_once(Bytes::new())
         .await;
-    assert!(res.is_err());
+    assert_eq!(
+        res,
+        Err(error::SendPacketError::Encode(
+            error::EncodeError::MalformedPacket
+        ))
+    );
+    assert!(sink.is_open());
+    assert_eq!(*topics.lock().unwrap(), ["test"]);
 
     sink.close();
     Ok(())
@@ -65,19 +80,15 @@ async fn test_connect_failed() -> std::io::Result<()> {
     Ok(())
 }
 
-/// STATEMENT: A client publish fails with a server configured to close its sink before
-/// acknowledging.
-///
-/// HOW:
-/// - Use a publish handler that closes its sink before delaying its acknowledgment.
-/// - Publish to `#` and assert that the send returns an error.
-#[ntex::test]
-async fn test_disconnect() -> std::io::Result<()> {
-    let srv = server::test_server(async |_| {
-        MqttServer::new(async |con: &Session<St>| {
-            let sink = con.sink().clone();
+/// Publishes to a server whose publish handler calls `close` before the acknowledgment, asserts
+/// that the client publish fails with `Disconnected`, and returns the received disconnect.
+async fn close_on_publish(close: impl Fn(&MqttSink) + Send + Clone + 'static) -> codec::Disconnect {
+    let srv = server::test_server(async move |_| {
+        let close = close.clone();
+        MqttServer::new(async move |con: &Session<St>| {
+            let (sink, close) = (con.sink().clone(), close.clone());
             Ok::<_, Infallible>(fn_service(async move |p: Publish| {
-                sink.close();
+                close(&sink);
                 sleep(Duration::from_millis(100)).await;
                 Ok::<_, TestError>(p.ack())
             }))
@@ -89,77 +100,86 @@ async fn test_disconnect() -> std::io::Result<()> {
     let client = connect_client(srv.addr()).await;
 
     let sink = client.sink();
-    ntex::rt::spawn(client.start_default());
+    let received = Rc::new(RefCell::new(Vec::new()));
+    let received2 = received.clone();
+    ntex::rt::spawn(
+        client.start(fn_service(async move |msg: client::ProtocolMessage| {
+            if let client::ProtocolMessage::Disconnect(ref msg) = msg {
+                received2.borrow_mut().push(msg.packet().clone());
+            }
+            Ok::<_, ()>(msg.ack())
+        })),
+    );
 
     let res = sink
-        .publish(ByteString::from_static("#"))
+        .publish(ByteString::from_static("test"))
         .send_at_least_once(Bytes::new())
         .await;
-    assert!(res.is_err());
-
-    Ok(())
+    assert_eq!(res, Err(error::SendPacketError::Disconnected));
+    assert!(!sink.is_open());
+    assert_eq!(received.borrow().len(), 1);
+    received.take().remove(0)
 }
 
-/// STATEMENT: A client publish fails with a server configured to close its sink with
-/// `ServerMoved`.
+/// STATEMENT: A client publish fails when the server closes its sink before the acknowledgment.
+///
+/// HOW:
+/// - Use a publish handler that closes its sink before delaying its acknowledgment.
+/// - Publish to `test` and assert that the send fails with `Disconnected`.
+/// - Assert that the client received exactly one, default, disconnect.
+#[ntex::test]
+async fn test_disconnect() {
+    let pkt = close_on_publish(MqttSink::close).await;
+    assert_eq!(pkt, codec::Disconnect::default());
+}
+
+/// STATEMENT: A client publish fails when the server closes its sink with `ServerMoved`, and the
+/// client receives that reason.
 ///
 /// HOW:
 /// - Configure a publish handler to call `close_with_reason` with `ServerMoved` before
 ///   acknowledging.
-/// - Publish to `#` from a running client and assert that the send fails.
+/// - Publish to `test` from a running client and assert that the send fails with `Disconnected`.
+/// - Compare the only disconnect received by the client with the packet given to the sink.
 #[ntex::test]
-async fn test_disconnect_with_reason() -> std::io::Result<()> {
-    let srv = server::test_server(async |_| {
-        MqttServer::new(async |con: &Session<St>| {
-            let sink = con.sink().clone();
-            Ok::<_, Infallible>(fn_service(async move |p: Publish| {
-                let pkt = codec::Disconnect {
-                    reason_code: codec::DisconnectReasonCode::ServerMoved,
-                    ..Default::default()
-                };
-                sink.close_with_reason(pkt);
-                sleep(Duration::from_millis(100)).await;
-                Ok::<_, TestError>(p.ack())
-            }))
-        })
-        .build(connect)
-    });
-
-    // connect to server
-    let client = connect_client(srv.addr()).await;
-
-    let sink = client.sink();
-    ntex::rt::spawn(client.start_default());
-
-    let res = sink
-        .publish(ByteString::from_static("#"))
-        .send_at_least_once(Bytes::new())
-        .await;
-    assert!(res.is_err());
-
-    Ok(())
+async fn test_disconnect_with_reason() {
+    let pkt = codec::Disconnect {
+        reason_code: codec::DisconnectReasonCode::ServerMoved,
+        ..Default::default()
+    };
+    let pkt2 = pkt.clone();
+    let received = close_on_publish(move |sink| sink.close_with_reason(pkt2.clone())).await;
+    assert_eq!(received, pkt);
 }
 
-/// STATEMENT: Errors from both the disconnect protocol handler and the stop handler still
-/// close the connection.
+/// STATEMENT: An error from the control service while reporting a protocol-service error closes
+/// the connection.
 ///
 /// HOW:
-/// - Make the protocol handler return `TestError` for a disconnect and the control handler
-///   return another error.
-/// - Send a disconnect after the handshake and assert end of stream.
+/// - Make the protocol handler fail on `PINGREQ` and the control handler fail on the resulting
+///   error notification.
+/// - Send `PINGREQ` after the handshake, assert end of stream without a reply, and check that
+///   both handlers were called once.
 #[ntex::test]
 async fn test_nested_errors_handling() -> std::io::Result<()> {
-    let srv = server::test_server(async |_| {
+    let log = Arc::new(Mutex::new(Vec::new()));
+    let log2 = log.clone();
+    let srv = server::test_server(async move |_| {
+        let (log, log2) = (log2.clone(), log2.clone());
         MqttServer::new(async |p: Publish| Ok::<_, TestError>(p.ack()))
             .protocol(async move |msg| {
-                if let ProtocolMessage::Disconnect(_) = msg {
+                if let ProtocolMessage::Ping(_) = msg {
+                    log.lock().unwrap().push("protocol");
                     Err(TestError)
                 } else {
                     Ok(msg.ack())
                 }
             })
             .control(async move |msg| match msg {
-                Control::Stop(Reason::Error(_)) => Err(TestError),
+                Control::Stop(Reason::Error(_)) => {
+                    log2.lock().unwrap().push("control");
+                    Err(TestError)
+                }
                 _ => panic!("{:?}", msg),
             })
             .build(connect)
@@ -168,11 +188,12 @@ async fn test_nested_errors_handling() -> std::io::Result<()> {
     // connect to server
     let (io, codec) = handshake(&srv).await;
 
-    // disconnect
-    io.send(Encoded::Packet(codec::Disconnect::default().into()), &codec)
+    io.send(Encoded::Packet(Packet::PingRequest), &codec)
         .await
         .unwrap();
-    assert!(io.recv(&codec).await.unwrap().is_none());
+    let res = timeout(Millis(2000), io.recv(&codec)).await.unwrap();
+    assert!(res.unwrap().is_none());
+    assert_eq!(*log.lock().unwrap(), ["protocol", "control"]);
 
     Ok(())
 }
@@ -184,26 +205,33 @@ async fn test_nested_errors_handling() -> std::io::Result<()> {
 /// - Fail the disconnect handler and let the control handler propose an
 ///   `ImplementationSpecificError` disconnect.
 /// - Send a disconnect and assert that the peer closes without sending a packet.
+/// - Check that the disconnect handler was called, and then the control handler with the error.
 #[ntex::test]
 async fn test_disconnect_on_error() -> std::io::Result<()> {
-    let srv = server::test_server(async |_| {
+    let log = Arc::new(Mutex::new(Vec::new()));
+    let log2 = log.clone();
+    let srv = server::test_server(async move |_| {
+        let (log, log2) = (log2.clone(), log2.clone());
         MqttServer::new(async move |p: Publish| Ok::<_, TestError>(p.ack()))
             .protocol(async move |msg| {
                 if let ProtocolMessage::Disconnect(_) = msg {
+                    log.lock().unwrap().push("protocol");
                     Err(TestError)
                 } else {
                     Ok(msg.ack())
                 }
             })
             .control(async move |msg| match msg {
-                Control::Stop(Reason::Error(_)) => Ok(Some(
-                    codec::Packet::from(codec::Disconnect {
-                        reason_code: codec::DisconnectReasonCode::ImplementationSpecificError,
-                        ..Default::default()
-                    })
-                    .into(),
-                )),
-                Control::Stop(Reason::PeerGone(_)) => Ok::<_, TestError>(None),
+                Control::Stop(Reason::Error(_)) => {
+                    log2.lock().unwrap().push("control");
+                    Ok::<_, TestError>(Some(
+                        codec::Packet::from(codec::Disconnect {
+                            reason_code: codec::DisconnectReasonCode::ImplementationSpecificError,
+                            ..Default::default()
+                        })
+                        .into(),
+                    ))
+                }
                 _ => panic!("{:?}", msg),
             })
             .build(connect)
@@ -216,8 +244,9 @@ async fn test_disconnect_on_error() -> std::io::Result<()> {
     io.send(Encoded::Packet(codec::Disconnect::default().into()), &codec)
         .await
         .unwrap();
-    let res = io.recv(&codec).await.unwrap();
-    assert!(res.is_none());
+    let res = timeout(Millis(2000), io.recv(&codec)).await.unwrap();
+    assert!(res.unwrap().is_none());
+    assert_eq!(*log.lock().unwrap(), ["protocol", "control"]);
 
     Ok(())
 }
@@ -588,48 +617,49 @@ async fn test_ping_during_subscribe() {
 /// STATEMENT: Disabling problem information omits acknowledgment properties and reason strings.
 ///
 /// HOW:
-/// - Connect with `request_problem_info` disabled and a 30-byte maximum packet size.
-/// - Have the server attach large user properties and a reason to a QoS 1 acknowledgment;
-///   assert both are absent in the received acknowledgment.
+/// - Connect with `request_problem_info` disabled and no packet-size limit, and repeat with it
+///   enabled.
+/// - Have the server attach a user property and a reason to a QoS 1 acknowledgment; assert both
+///   are absent in the first acknowledgment and present in the second one.
 #[ntex::test]
 async fn test_request_problem_info() {
     let srv = server::test_server(async move |_| {
         MqttServer::new(async move |p: Publish| {
             Ok::<_, TestError>(
                 p.ack()
-                    .properties(|props| {
-                        props.push((
-                            "ssssssssssssssssssssssssssssssssssss".into(),
-                            "ssssssssssssssssssssssssssssssssssss".into(),
-                        ))
-                    })
+                    .properties(|props| props.push(("name".into(), "value".into())))
                     .reason("TEST".into()),
             )
         })
         .build(async move |con: Connect| Ok::<_, ()>(con.ack(St)))
     });
 
-    // connect to server
-    let client = try_connect_client(
-        client::Connect::new(srv.addr())
-            .client_id("user")
-            .max_packet_size(30)
-            .packet(|pkt| pkt.request_problem_info = false),
-    )
-    .await
-    .unwrap();
-
-    let sink = client.sink();
-
-    ntex::rt::spawn(client.start_default());
-
-    let res = sink
-        .publish(ByteString::from_static("topic"))
-        .send_at_least_once(Bytes::new())
+    for enabled in [false, true] {
+        let client = try_connect_client(
+            client::Connect::new(srv.addr())
+                .client_id("user")
+                .packet(|pkt| pkt.request_problem_info = enabled),
+        )
         .await
         .unwrap();
-    assert!(res.properties.is_empty());
-    assert!(res.reason_string.is_none());
+
+        let sink = client.sink();
+
+        ntex::rt::spawn(client.start_default());
+
+        let res = sink
+            .publish(ByteString::from_static("topic"))
+            .send_at_least_once(Bytes::new())
+            .await
+            .unwrap();
+        if enabled {
+            assert_eq!(res.properties, [("name".into(), "value".into())]);
+            assert_eq!(res.reason_string, Some("TEST".into()));
+        } else {
+            assert!(res.properties.is_empty());
+            assert!(res.reason_string.is_none());
+        }
+    }
 }
 
 /// STATEMENT: Subscription rejection acknowledgments preserve the configured status and reason
@@ -749,42 +779,39 @@ async fn test_handle_incoming() -> std::io::Result<()> {
     Ok(())
 }
 
-/// Binds the server QoS limits into a closure that checks publish handling after disconnect.
-fn make_handle_or_drop_test(
-    max_qos: QoS,
-    handle_qos_after_disconnect: Option<QoS>,
-) -> impl Fn(QoS) -> Pin<Box<dyn Future<Output = bool>>> {
-    move |publish_qos| {
-        Box::pin(handle_or_drop_publish_after_disconnect(
-            publish_qos,
-            max_qos,
-            handle_qos_after_disconnect,
-        ))
-    }
-}
-
-/// Buffers a publish followed by a disconnect, verifies disconnect handling, and reports
-/// publish delivery.
-async fn handle_or_drop_publish_after_disconnect(
+/// Closes a connection while the server cannot take more publishes and reports whether the
+/// waiting publish was handled after that.
+async fn publish_handled_after_close(
     publish_qos: QoS,
-    max_qos: QoS,
     handle_qos_after_disconnect: Option<QoS>,
 ) -> bool {
-    let publish = Arc::new(AtomicBool::new(false));
-    let publish2 = publish.clone();
-    let disconnect = Arc::new(AtomicBool::new(false));
-    let disconnect2 = disconnect.clone();
+    let log = Arc::new(Mutex::new(Vec::new()));
+    let log2 = log.clone();
 
     let srv = server::TestServerBuilder::new(async move |_| {
-        let publish = publish2.clone();
-        let disconnect = disconnect2.clone();
-        MqttServer::new(async move |p: Publish| {
-            publish.store(true, Relaxed);
-            Ok::<_, TestError>(p.ack())
+        let (log, log2) = (log2.clone(), log2.clone());
+        MqttServer::new(async move |con: &Session<St>| {
+            let (sink, log) = (con.sink().clone(), log.clone());
+            Ok::<_, Infallible>(fn_service(async move |p: Publish| {
+                // the first publish exceeds the size limit until the connection is closed,
+                // packets sent to the closed peer reset the connection
+                if p.publish_topic() == "first" {
+                    while sink
+                        .publish("test")
+                        .send_at_most_once(Bytes::new())
+                        .await
+                        .is_ok()
+                    {
+                        sleep(Millis(10)).await;
+                    }
+                }
+                log.lock().unwrap().push(p.publish_topic().to_string());
+                Ok::<_, TestError>(p.ack())
+            }))
         })
         .protocol(async move |msg| match msg {
             ProtocolMessage::Disconnect(msg) => {
-                disconnect.store(true, Relaxed);
+                log2.lock().unwrap().push("disconnect".to_string());
                 Ok::<_, TestError>(msg.ack())
             }
             _ => Ok(msg.disconnect()),
@@ -794,77 +821,59 @@ async fn handle_or_drop_publish_after_disconnect(
     .config(
         SharedCfg::new("MQTT").add(
             MqttServiceConfig::new()
-                .set_max_qos(max_qos)
+                .set_max_qos(QoS::ExactlyOnce)
+                .set_max_receive_size(1)
                 .set_handle_qos_after_disconnect(handle_qos_after_disconnect),
         ),
     )
     .start();
 
-    let packet_id = match publish_qos {
-        QoS::AtMostOnce => None,
-        _ => Some(pid(1)),
-    };
-    let (io, codec) = connect_raw(&srv).await;
-
-    io.encode(
-        Encoded::Publish(
-            codec::Publish {
-                packet_id,
-                qos: publish_qos,
-                ..pkt_publish()
-            },
-            None,
-        ),
-        &codec,
-    )
-    .unwrap();
-
-    io.encode(
-        Encoded::Packet(Packet::Disconnect(Box::new(codec::Disconnect {
-            reason_code: codec::DisconnectReasonCode::ReceiveMaximumExceeded,
-            session_expiry_interval_secs: None,
-            server_reference: None,
-            reason_string: None,
-            user_properties: Default::default(),
-        }))),
-        &codec,
-    )
-    .unwrap();
+    let (io, codec) = handshake(&srv).await;
+    let packet_id = (publish_qos != QoS::AtMostOnce).then_some(1);
+    for pkt in [
+        pkt_publish_to("first", QoS::AtMostOnce, None),
+        pkt_publish_to("second", publish_qos, packet_id),
+    ] {
+        io.encode(Encoded::Publish(pkt, None), &codec).unwrap();
+    }
+    io.encode(Encoded::Packet(codec::Disconnect::default().into()), &codec)
+        .unwrap();
     io.flush(true).await.unwrap();
-    sleep(Millis(250)).await;
     io.close();
     drop(io);
-    sleep(Millis(250)).await;
 
-    assert!(disconnect.load(Relaxed));
-
-    publish.load(Relaxed)
+    // DISCONNECT is handled after both publishes
+    wait_until(|| log.lock().unwrap().iter().any(|p| p == "disconnect")).await;
+    let log = log.lock().unwrap();
+    match log.iter().map(String::as_str).collect::<Vec<_>>()[..] {
+        ["first", "second", "disconnect"] => true,
+        ["first", "disconnect"] => false,
+        _ => panic!("unexpected order {log:?}"),
+    }
 }
 
-/// STATEMENT: Buffered publishes within the configured post-disconnect QoS threshold are handled.
+/// STATEMENT: A publish received before the connection closes is handled after that only if its
+/// QoS does not exceed the configured threshold, and is dropped by default.
 ///
 /// HOW:
-/// - Vary the server maximum QoS and `handle_qos_after_disconnect` across QoS 0, 1, and 2.
-/// - For each permitted QoS, buffer a publish before a disconnect and assert that both
-///   handlers run.
+/// - Let the first publish exceed the receive size limit until the connection is closed, so the
+///   second one is dispatched after that.
+/// - Combine every publish QoS with every threshold, including none, and check whether the second
+///   publish is handled.
+/// - In all cases the helper requires the first publish and the disconnect to be handled, in the
+///   order they were sent.
 #[ntex::test]
-async fn test_handle_incoming_after_disconnect() -> std::io::Result<()> {
-    let handle_publish = make_handle_or_drop_test(QoS::AtMostOnce, Some(QoS::AtMostOnce));
-    assert!(handle_publish(QoS::AtMostOnce).await);
-
-    let handle_publish = make_handle_or_drop_test(QoS::AtLeastOnce, Some(QoS::AtMostOnce));
-    assert!(handle_publish(QoS::AtMostOnce).await);
-
-    let handle_publish = make_handle_or_drop_test(QoS::AtLeastOnce, Some(QoS::AtLeastOnce));
-    assert!(handle_publish(QoS::AtMostOnce).await);
-    assert!(handle_publish(QoS::AtLeastOnce).await);
-
-    let handle_publish = make_handle_or_drop_test(QoS::ExactlyOnce, Some(QoS::ExactlyOnce));
-    assert!(handle_publish(QoS::AtMostOnce).await);
-    assert!(handle_publish(QoS::AtLeastOnce).await);
-    assert!(handle_publish(QoS::ExactlyOnce).await);
-
-    Ok(())
+async fn test_handle_incoming_after_disconnect() {
+    let all = [QoS::AtMostOnce, QoS::AtLeastOnce, QoS::ExactlyOnce];
+    for max_qos in [None, Some(all[0]), Some(all[1]), Some(all[2])] {
+        for qos in all {
+            assert_eq!(
+                publish_handled_after_close(qos, max_qos).await,
+                max_qos.is_some_and(|max_qos| qos <= max_qos),
+                "publish {qos:?}, threshold {max_qos:?}"
+            );
+        }
+    }
 }
 
 /// STATEMENT: Publishing above the server's maximum QoS produces a protocol violation and a

@@ -705,51 +705,53 @@ mod tests {
         }
     }
 
-    /// STATEMENT: Counter and wrapped-service readiness changes wake all registered readiness waiters.
+    /// STATEMENT: All readiness waiters are released when the byte counter, the wrapped service, or
+    /// both become ready again.
     ///
     /// HOW:
-    /// - Start a gated call that exceeds the byte limit and makes `Srv2` not ready.
-    /// - Register two readiness waiters before releasing the gate and verify both finish within their timeouts.
+    /// - Start a gated call that exceeds the byte limit, makes `Srv2` not ready, or does both.
+    /// - Register two readiness waiters and verify they wait until the gate opens, then both finish.
     #[ntex::test]
     async fn test_inflight3() {
-        let gate = Condition::new();
-        let srv = Pipeline::new(
-            (),
-            InFlightServiceImpl::new(
-                1,
-                10,
-                Srv2 {
+        for (max_size, srv_waits) in [(10, true), (10, false), (0, true)] {
+            let gate = Condition::new();
+            let srv = if srv_waits {
+                let srv = Srv2 {
                     gate: gate.clone(),
                     cnt: Cell::new(false),
                     waker: LocalWaker::new(),
                     changed: ReadyNotifier::new(),
-                },
-            ),
-        );
-        assert_eq!(lazy(|cx| srv.poll_ready(cx)).await, Poll::Ready(Ok(())));
+                };
+                Pipeline::new((), InFlightServiceImpl::new(1, max_size, srv))
+            } else {
+                let srv = GateService(gate.clone());
+                Pipeline::new((), InFlightServiceImpl::new(1, max_size, srv))
+            };
+            assert_eq!(lazy(|cx| srv.poll_ready(cx)).await, Poll::Ready(Ok(())));
 
-        let srv2 = srv.bind();
-        ntex_util::spawn(async move {
-            let _ = srv2.call(()).await;
-        });
-        sleep(Millis(25)).await;
-        assert_eq!(lazy(|cx| srv.poll_ready(cx)).await, Poll::Pending);
+            let srv2 = srv.bind();
+            ntex_util::spawn(async move {
+                let _ = srv2.call(()).await;
+            });
+            sleep(Millis(25)).await;
+            assert_eq!(lazy(|cx| srv.poll_ready(cx)).await, Poll::Pending);
 
-        let srv2 = srv.bind();
-        let (tx, rx) = oneshot::channel();
-        ntex_util::spawn(async move {
-            let _ = srv2.ready().await;
-            let _ = tx.send(());
-        });
+            let released = Rc::new(Cell::new(0));
+            for _ in 0..2 {
+                let srv2 = srv.bind();
+                let released = released.clone();
+                ntex_util::spawn(async move {
+                    srv2.ready().await.unwrap();
+                    released.set(released.get() + 1);
+                });
+            }
+            sleep(Millis(25)).await;
+            assert_eq!(released.get(), 0, "{max_size} {srv_waits}");
 
-        // both readiness waiters are registered before the call completes
-        let (res, ()) = ntex_util::future::join(timeout(Millis(5000), srv.ready()), async {
-            sleep(Millis(10)).await;
             gate.notify_and_lock(());
-        })
-        .await;
-        assert_eq!(res, Ok(Ok(())));
-        assert_eq!(timeout(Millis(5000), rx).await, Ok(Ok(())));
+            sleep(Millis(25)).await;
+            assert_eq!(released.get(), 2, "{max_size} {srv_waits}");
+        }
     }
 
     /// Publish or payload chunk, the flag indicates that payload chunks follow
@@ -921,39 +923,75 @@ mod tests {
         b.ready().await.unwrap();
     }
 
+    /// Reports a readiness change in every call and fails the call.
+    struct NotifyService(ReadyNotifier);
+
+    impl Service<(), Req> for NotifyService {
+        type Res = ();
+        type Error = ();
+
+        fn bind(&self, ctx: BindCtx<'_>) {
+            ctx.subscribe(&self.0);
+        }
+
+        async fn call(&self, _: Req, _: Ctx<'_, Self, ()>) -> Result<(), ()> {
+            self.0.notify();
+            Err(())
+        }
+    }
+
     /// STATEMENT: A panicking readiness callback does not leak byte accounting, slots, or streaming state.
     ///
     /// HOW:
-    /// - For complete and streaming publishes, install a callback that panics during the first call poll and catch the unwind.
-    /// - Drop the call and verify byte count, slot count, and streaming state are cleared.
-    /// - Make another failing service call and verify pipeline readiness still succeeds.
+    /// - For complete and streaming publishes, panic in each readiness notification of a call in
+    ///   turn, one of them is sent by the wrapped service while the call holds a slot.
+    /// - Catch the unwind, drop the call and verify byte count, slot count, and streaming state are cleared.
+    /// - Make another call, verify that it sends the same number of notifications, and that the
+    ///   pipeline is ready after it.
     #[ntex::test]
     async fn test_notification_panic_releases_limits() {
         use std::future::Future;
         use std::panic::{AssertUnwindSafe, catch_unwind};
 
-        for streaming in [false, true] {
-            let service = Rc::new(InFlightServiceImpl::new(
-                1,
-                10,
-                ntex_service::fn_service(async |_: Req| Err::<(), ()>(())),
-            ));
-            let pipeline = Pipeline::new((), service.clone());
-            let armed = Cell::new(true);
-            let callback = ntex_service::ReadyCallback::new(move |_| {
-                assert!(!armed.replace(false), "callback panic");
-            });
-            pipeline.on_notify(&callback);
-            let mut call = Box::pin(pipeline.call(Req::Publish(streaming)));
-            let mut cx = Context::from_waker(Waker::noop());
-            assert!(catch_unwind(AssertUnwindSafe(|| call.as_mut().poll(&mut cx))).is_err());
-            drop(call);
-            assert_eq!(service.count.0.cur_size.get(), 0);
-            assert_eq!(service.count.0.cur_cap.get(), 0);
-            assert_eq!(service.streaming.get(), None);
+        // number of slots taken at each notification
+        let complete: &[u16] = &[0, 1, 0];
+        let streaming: &[u16] = &[0, 0, 1, 0, 0];
 
-            assert_eq!(pipeline.call(Req::Publish(streaming)).await, Err(()));
-            pipeline.ready().await.unwrap();
+        for (more, slots) in [(false, complete), (true, streaming)] {
+            for (at, slots_taken) in slots.iter().enumerate() {
+                let service = Rc::new(InFlightServiceImpl::new(
+                    1,
+                    10,
+                    NotifyService(ReadyNotifier::new()),
+                ));
+                let pipeline = Pipeline::new((), service.clone());
+                let calls = Rc::new(Cell::new(0));
+                let calls2 = calls.clone();
+                let service2 = service.clone();
+                let callback = ntex_service::ReadyCallback::new(move |_| {
+                    let num = calls2.get();
+                    calls2.set(num + 1);
+                    if num == at {
+                        assert_eq!(service2.count.0.cur_cap.get(), *slots_taken);
+                        panic!("callback panic");
+                    }
+                });
+                pipeline.on_notify(&callback);
+                let mut call = Box::pin(pipeline.call(Req::Publish(more)));
+                let mut cx = Context::from_waker(Waker::noop());
+                let res = catch_unwind(AssertUnwindSafe(|| call.as_mut().poll(&mut cx)));
+                let err = res.unwrap_err();
+                assert_eq!(err.downcast_ref(), Some(&"callback panic"), "{more} {at}");
+                drop(call);
+                assert_eq!(service.count.0.cur_size.get(), 0);
+                assert_eq!(service.count.0.cur_cap.get(), 0);
+                assert_eq!(service.streaming.get(), None);
+
+                let num = calls.get();
+                assert_eq!(pipeline.call(Req::Publish(more)).await, Err(()));
+                assert_eq!(calls.get() - num, slots.len());
+                pipeline.ready().await.unwrap();
+            }
         }
     }
 

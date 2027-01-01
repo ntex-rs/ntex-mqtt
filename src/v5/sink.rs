@@ -1179,6 +1179,7 @@ mod tests {
             Err(SendPacketError::StreamingCancelled)
         );
         assert_eq!(sink.credit(), 2);
+        sleep(Millis(50)).await;
         assert!(client.read_any().is_empty());
     }
 
@@ -1259,6 +1260,7 @@ mod tests {
         );
         assert_eq!(sink.subscribe(None).send().await.map(|_| ()), malformed);
         assert_eq!(sink.unsubscribe().send().await.map(|_| ()), malformed);
+        sleep(Millis(50)).await;
         assert!(client.read_any().is_empty());
         assert!(sink.is_open());
     }
@@ -1721,6 +1723,7 @@ mod tests {
             Poll::Ready(Err(SendPacketError::NotAllowed))
         );
         assert!(sink.is_open());
+        sleep(Millis(50)).await;
         assert!(client.read_any().is_empty());
     }
 

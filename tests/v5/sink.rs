@@ -6,11 +6,14 @@ use super::*;
 /// HOW:
 /// - Connect with a 30-byte packet maximum and attempt a server publish containing oversized
 ///   user properties.
-/// - Assert `EncodeError::OverMaxPacketSize` in the spawned server send and a successful
-///   client QoS 1 publish.
+/// - Assert `EncodeError::OverMaxPacketSize` for the server send and a successful client QoS 1
+///   publish.
 #[ntex::test]
 async fn test_sink_encoder_error_pub_qos1() {
+    let result = Arc::new(Mutex::new(None));
+    let result2 = result.clone();
     let srv = server::test_server(async move |_| {
+        let result = result2.clone();
         MqttServer::new(async move |p: Publish| {
             sleep(Duration::from_millis(50)).await;
             Ok::<_, TestError>(p.ack())
@@ -31,14 +34,10 @@ async fn test_sink_encoder_error_pub_qos1() {
                     "ssssssssssssssssssssssssssssssssssss".into(),
                 ));
             });
+            let result = result.clone();
             ntex::rt::spawn(async move {
                 let res = builder.send_at_least_once(Bytes::new()).await;
-                assert_eq!(
-                    res,
-                    Err(error::SendPacketError::Encode(
-                        error::EncodeError::OverMaxPacketSize
-                    ))
-                );
+                *result.lock().unwrap() = Some(res);
             });
             Ok::<_, TestError>(con.ack(St))
         })
@@ -62,6 +61,12 @@ async fn test_sink_encoder_error_pub_qos1() {
         .send_at_least_once(Bytes::new())
         .await;
     assert!(res.is_ok());
+    assert_eq!(
+        *result.lock().unwrap(),
+        Some(Err(error::SendPacketError::Encode(
+            error::EncodeError::OverMaxPacketSize
+        )))
+    );
 }
 
 /// STATEMENT: An oversized server QoS 0 publish reports a local encoding error without
@@ -219,30 +224,29 @@ async fn test_sink_success_after_encoder_error_qos1() {
 /// connection acknowledgment.
 ///
 /// HOW:
-/// - Poll `ready` during the handshake and assert a pending result and `is_ready` equal to
-///   `false`.
-/// - Spawn a waiter that checks readiness and sends a publish after acknowledgment.
-/// - Compare the connection acknowledgment and assert that the following receive succeeds.
+/// - Spawn a waiter that polls `ready` during the handshake, assert that it is pending and
+///   `is_ready` is `false` before the handshake completes.
+/// - The waiter publishes once `ready` completes, with the readiness state as the payload.
+/// - Compare the connection acknowledgment and assert that the next packet is that publish.
 #[ntex::test]
 async fn test_sink_ready() -> std::io::Result<()> {
     let srv = server::test_server(async |_| {
         MqttServer::new(async |p: Publish| Ok::<_, TestError>(p.ack())).build(
             async move |packet: Connect| {
-                let sink = packet.sink();
-                let mut ready = Box::pin(sink.ready());
-                let res = lazy(|cx| Pin::new(&mut ready).poll(cx)).await;
-                assert!(res.is_pending());
-                assert!(!sink.is_ready());
-
-                let sink = sink.clone();
+                let sink = packet.sink().clone();
+                let (tx, rx) = oneshot::channel();
                 ntex::rt::spawn(async move {
-                    sink.ready().await;
-                    assert!(sink.is_ready());
+                    let mut ready = Box::pin(sink.ready());
+                    let pending = lazy(|cx| ready.as_mut().poll(cx)).await.is_pending();
+                    tx.send(pending && !sink.is_ready()).unwrap();
+
+                    let ready = ready.await && sink.is_ready();
                     sink.publish("/test")
-                        .send_at_most_once(Bytes::from_static(b"body"))
+                        .send_at_most_once(Bytes::from(format!("ready: {ready}")))
                         .await
                         .unwrap();
                 });
+                assert!(rx.await.unwrap());
 
                 Ok::<_, TestError>(packet.ack(St))
             },
@@ -264,8 +268,12 @@ async fn test_sink_ready() -> std::io::Result<()> {
         }))
     );
 
-    let result = io.recv(&codec).await;
-    assert!(result.is_ok());
+    let res = timeout(Millis(2000), io.recv(&codec)).await.unwrap();
+    let Some(Decoded::Publish(pkt, payload, ..)) = res.unwrap() else {
+        panic!("publish is not received");
+    };
+    assert_eq!(pkt.topic, "/test");
+    assert_eq!(payload, Bytes::from_static(b"ready: true"));
 
     Ok(())
 }

@@ -57,6 +57,9 @@ fn cl_disconnect(reason_code: codec::DisconnectReasonCode) -> Packet {
 /// Number of client-dispatcher scripts, including protocol failures and valid exchanges.
 const CASES: u8 = 29;
 
+/// Case of `client_case` that publishes to `a`, `a`, `b`, and `b` using topic aliases.
+const ALIAS_CASE: u8 = 7;
+
 /// Returns the server script and expected client responses for one client-dispatcher case.
 #[allow(clippy::too_many_lines)]
 fn client_case(case: u8) -> (Vec<Out>, Vec<Packet>) {
@@ -143,7 +146,7 @@ fn client_case(case: u8) -> (Vec<Out>, Vec<Packet>) {
             vec![cl_disconnect(D::TopicAliasInvalid)],
         ),
         // topic aliases are recorded, resolved and re-assigned
-        7 => (
+        ALIAS_CASE => (
             vec![
                 alias("a", 1, 1),
                 alias("", 1, 2),
@@ -456,7 +459,8 @@ async fn test_client_case_scripts_encode() {
 ///   ends or the connection closes.
 /// - Compare each case's response multiset, including the completion sentinel for nonterminal
 ///   cases, and assert the expected connection state.
-/// - Check that the received payloads include the reassembled `abcdefghi` stream.
+/// - Check the topics that publish handlers see for the topic alias case, and that the received
+///   payloads include the reassembled `abcdefghi` stream.
 #[ntex::test]
 async fn test_client_dispatcher() {
     let (srv, log) = scripted_server();
@@ -486,10 +490,13 @@ async fn test_client_dispatcher() {
         // a publish of the "slow" topic stays in flight until the gate is open
         let gate = Arc::new(AtomicBool::new(false));
         let (payloads, gate2) = (payloads.clone(), gate.clone());
+        let topics = Rc::new(RefCell::new(Vec::new()));
+        let topics2 = topics.clone();
         ntex::rt::spawn(
             client.start(async move |msg: client::control::ProtocolMessage| {
                 Ok::<_, ()>(match msg {
                     client::control::ProtocolMessage::Publish(p) => {
+                        topics2.borrow_mut().push(p.packet().topic.to_string());
                         if p.packet().topic == "slow" {
                             wait_until(|| gate2.load(Relaxed)).await;
                         }
@@ -540,6 +547,9 @@ async fn test_client_dispatcher() {
         expected.sort();
         assert_eq!(received(), expected, "case {case}");
         assert_eq!(sink.is_open(), !terminal, "case {case}");
+        if case == ALIAS_CASE {
+            assert_eq!(*topics.borrow(), ["a", "a", "b", "b"]);
+        }
         sink.close();
     }
 
@@ -573,6 +583,9 @@ fn srv_unsubscribe(packet_id: u16, filters: &[&str]) -> Out {
         topic_filters: filters.iter().map(|tf| ByteString::from(*tf)).collect(),
     })))
 }
+
+/// Case of `server_case` that publishes to `a`, `a`, `b`, and `b` using topic aliases.
+const SERVER_ALIAS_CASE: u8 = 6;
 
 /// Returns the restricted-capability flag, client script, and expected responses for a server
 /// case.
@@ -655,7 +668,7 @@ fn server_case(case: u8) -> (bool, Vec<Out>, Vec<Packet>) {
             )
         }
         // topic aliases are recorded, resolved and re-assigned
-        6 => (
+        SERVER_ALIAS_CASE => (
             true,
             vec![
                 alias("a", 1, 1),
@@ -877,13 +890,18 @@ fn server_case(case: u8) -> (bool, Vec<Out>, Vec<Packet>) {
 ///   handlers for identifier-collision cases.
 /// - Compare each response multiset for validation errors, alias resolution, duplicate
 ///   identifiers, streaming, and session-expiry checks.
+/// - Check the topics that the publish handler sees for the topic alias case.
 /// - Assert terminal cases close the connection and nonterminal cases remain open without
 ///   extra packets.
 #[ntex::test]
 async fn test_server_dispatcher() {
+    let topics = Arc::new(Mutex::new(Vec::new()));
     let build = |strict: bool| {
+        let topics = topics.clone();
         server::TestServerBuilder::new(async move |_| {
-            MqttServer::new(async |p: Publish| {
+            let topics = topics.clone();
+            MqttServer::new(async move |p: Publish| {
+                topics.lock().unwrap().push(p.publish_topic().to_string());
                 if p.publish_topic() == "slow" {
                     sleep(Millis(100)).await;
                 }
@@ -925,6 +943,7 @@ async fn test_server_dispatcher() {
         let (strict, script, expected) = server_case(case);
         let terminal = is_terminal(&expected);
         let (io, codec) = handshake(if strict { &strict_srv } else { &srv }).await;
+        topics.lock().unwrap().clear();
 
         for out in script {
             let res = match out {
@@ -953,6 +972,9 @@ async fn test_server_dispatcher() {
         received.sort();
         expected.sort();
         assert_eq!(received, expected, "case {case}");
+        if case == SERVER_ALIAS_CASE {
+            assert_eq!(*topics.lock().unwrap(), ["a", "a", "b", "b"]);
+        }
 
         // a terminal case closes the connection, otherwise it stays idle
         match timeout(Millis(250), io.recv(&codec)).await {
