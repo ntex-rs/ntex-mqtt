@@ -32,6 +32,8 @@ bitflags::bitflags! {
         const DISCONNECT      = 0b0010_0000; // Disconnect frame is sent
         /// Records that the peer has sent DISCONNECT.
         const DISCONNECT_RECV = 0b0100_0000; // Disconnect frame is received
+        /// Packets from the peer are no longer handled, new sends fail.
+        const STOPPED         = 0b1000_0000;
         /// Marks the client side of the connection.
         const CLIENT          = 0b1_0000_0000; // Client side of the connection
         /// Set after PINGREQ until the matching PINGRESP is received.
@@ -292,9 +294,9 @@ impl MqttShared {
         self.force_close();
     }
 
-    /// Returns whether the transport still accepts connection operations.
+    /// Returns whether the connection is open and packets from the peer are handled.
     pub(super) fn is_active(&self) -> bool {
-        self.io.is_active()
+        self.io.is_active() && !self.flags.get().contains(Flags::STOPPED)
     }
 
     /// Returns whether more bytes are required for an outgoing publish payload.
@@ -1082,6 +1084,25 @@ impl FrameState for MqttShared {
     #[inline]
     fn is_last_taken(&self) -> bool {
         self.flags.get().contains(Flags::DISCONNECT_TAKEN)
+    }
+
+    #[inline]
+    fn publish_qos(&self, item: &Decoded) -> Option<QoS> {
+        match item {
+            Decoded::Publish(publish, ..) if !self.is_client() => Some(publish.qos),
+            _ => None,
+        }
+    }
+
+    fn fail_payload(&self) {
+        self.drop_payload(&error::PayloadError::Disconnected);
+    }
+
+    fn fail_acks(&self) {
+        let mut flags = self.flags.get();
+        flags.insert(Flags::STOPPED);
+        self.flags.set(flags);
+        self.clear_queues();
     }
 
     #[inline]

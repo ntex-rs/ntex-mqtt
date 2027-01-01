@@ -41,6 +41,10 @@
 * v3, v5: Running handlers are no longer cancelled as soon as the connection closes,
   they can finish until `Control::Stop` is handled. Broken since 9.1.0
 
+* v3, v5: Publish handlers allowed by `set_handle_qos_after_disconnect` are no longer
+  cancelled after `Control::Stop`, they can run without a time limit. A publish with an
+  incomplete payload is still cancelled
+
 * v3, v5: Fix a connection that never stops if the `Control::WrBackpressure` handler does
   not complete. The handler is cancelled after the io shutdown timeout and `Control::Stop`
   is delivered

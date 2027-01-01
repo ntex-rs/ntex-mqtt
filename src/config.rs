@@ -385,30 +385,25 @@ impl MqttServiceConfig {
     }
 
     #[must_use]
-    /// Set the highest received publish `QoS` still handled after disconnection.
+    /// Set the highest `QoS` of received publishes a server still handles after the
+    /// connection ends.
     ///
-    /// By default, messages received before dispatched to the publish service will be dropped
-    /// once the connection is closing, either the client disconnected or the server
-    /// started closing the connection.
+    /// It does not matter whether the client or the server ends the connection. Publishes
+    /// up to this `QoS` are still passed to the publish service if they were received
+    /// before that. Their handlers are not cancelled and have no time limit, a handler
+    /// that never completes keeps the connection in memory until the server stops. Only
+    /// a publish whose payload is incomplete is cancelled.
     ///
-    /// If this option is set to `Some(QoS::AtMostOnce)`, only the received `QoS 0` messages will
-    /// always be handled by the server's publish service no matter if the client is disconnected
-    /// or not.
+    /// Once [`Control::Stop`](crate::Control::Stop) is handled, these handlers cannot send
+    /// to the client and waiting for an ack fails. The response to the publish is sent only
+    /// if the client closed just its sending side, without `DISCONNECT`.
     ///
-    /// If this option is set to `Some(QoS::AtLeastOnce)`, the received `QoS 0` and `QoS 1` messages
-    /// will always be handled by the server's publish service no matter if the client
-    /// is disconnected or not. The `QoS 2` messages will be dropped if the client disconnecting is
-    /// detected before the server dispatches them to the publish service.
+    /// Publishes with a higher `QoS` are dropped if the publish service did not get them
+    /// before the connection ends, and their running handlers can be cancelled.
     ///
-    /// If this option is set to `Some(QoS::ExactlyOnce)`, all the messages received will always
-    /// be handled by the server's publish service no matter if the client is disconnected or not.
-    ///
-    /// The received messages which `QoS` larger than the `max_handle_qos` will not be guaranteed to
-    /// be handled or not after the client disconnect. It depends on the network condition.
-    ///
-    /// By default handle-qos-after-disconnect is set to `None`
-    pub fn set_handle_qos_after_disconnect(mut self, max_handle_qos: Option<QoS>) -> Self {
-        self.handle_qos_after_disconnect = max_handle_qos;
+    /// By default it is set to `None`, this applies to all publishes.
+    pub fn set_handle_qos_after_disconnect(mut self, max_qos: Option<QoS>) -> Self {
+        self.handle_qos_after_disconnect = max_qos;
         self
     }
 

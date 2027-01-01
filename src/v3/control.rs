@@ -27,8 +27,12 @@ pub enum ProtocolMessage {
     ///
     /// The message waits for its turn. After the io shutdown timeout
     /// (`IoConfig::set_shutdown_timeout()`) other running handlers are cancelled to let
-    /// it through. It is dropped if the service does not become ready within the same
-    /// time after that.
+    /// it through, except for publishes allowed by
+    /// [`MqttServiceConfig::set_handle_qos_after_disconnect()`]. It waits for these without
+    /// a limit. It is dropped if the service does not become ready within the same time
+    /// after that.
+    ///
+    /// [`MqttServiceConfig::set_handle_qos_after_disconnect()`]: crate::MqttServiceConfig::set_handle_qos_after_disconnect
     Disconnect(Disconnect),
     /// Ping packet from a client
     Ping(Ping),

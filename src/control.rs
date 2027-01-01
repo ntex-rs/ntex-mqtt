@@ -25,6 +25,11 @@ pub enum Control<E> {
     ///
     /// If the peer sent `DISCONNECT`, the message is delivered after the
     /// `ProtocolMessage::Disconnect` handler completes.
+    ///
+    /// Running handlers are cancelled after this message is handled, except for publishes
+    /// allowed by [`MqttServiceConfig::set_handle_qos_after_disconnect()`].
+    ///
+    /// [`MqttServiceConfig::set_handle_qos_after_disconnect()`]: crate::MqttServiceConfig::set_handle_qos_after_disconnect
     Stop(Reason<E>),
 }
 
