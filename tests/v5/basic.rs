@@ -1294,6 +1294,60 @@ async fn test_handshake_response_info() {
     }
 }
 
+/// STATEMENT: Authentication properties are sent in `CONNACK` only if the client sent an
+/// authentication method.
+///
+/// HOW:
+/// - Set the authentication method and data in accepted and refused acknowledgments, and remove
+///   or add the method in the packet owned by the handshake service.
+/// - Connect with and without a method; assert the reason code and that only the received method
+///   counts.
+#[ntex::test]
+async fn test_handshake_auth_method() {
+    use codec::ConnectAckReason::{NotAuthorized, Success};
+
+    const METHOD: ByteString = ByteString::from_static("m");
+
+    for reason_code in [Success, NotAuthorized] {
+        let srv = server::test_server(async move |_| {
+            MqttServer::new(async |p: Publish| Ok::<_, TestError>(p.ack())).build(
+                async move |mut msg: Connect| {
+                    let pkt = msg.packet_mut();
+                    pkt.auth_method = pkt.auth_method.is_none().then_some(METHOD);
+                    let ack = codec::ConnectAck {
+                        reason_code,
+                        auth_method: Some(METHOD),
+                        auth_data: Some(Bytes::from_static(b"d")),
+                        ..Default::default()
+                    };
+                    Ok::<_, TestError>(if reason_code == Success {
+                        msg.ack(St).with(|pkt| *pkt = ack)
+                    } else {
+                        msg.fail_with(ack)
+                    })
+                },
+            )
+        });
+
+        for method in [None, Some(METHOD)] {
+            let io = srv.connect().await.unwrap();
+            let codec = codec::Codec::default();
+            let mut pkt = codec::Connect::default().client_id("user");
+            pkt.auth_method = method.clone();
+            let Packet::ConnectAck(ack) = send_recv(&io, &codec, Encoded::Packet(pkt.into())).await
+            else {
+                panic!("CONNACK is expected");
+            };
+            assert_eq!(ack.reason_code, reason_code);
+            assert_eq!(
+                ack.auth_data.as_deref(),
+                method.as_ref().map(|_| b"d".as_slice())
+            );
+            assert_eq!(ack.auth_method, method);
+        }
+    }
+}
+
 /// STATEMENT: Invalid will topics and will response topics are rejected before the handshake
 /// service is called.
 ///

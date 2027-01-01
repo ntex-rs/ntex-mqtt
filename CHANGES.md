@@ -133,6 +133,12 @@
 * v5: Server does not send `response_info` in `CONNACK` unless the client requested it
   [MQTT-3.1.2-28]
 
+* v5: Server does not send `auth_method` and `auth_data` in `CONNACK` if the client did not
+  send an authentication method [MQTT-4.12.0-6]
+
+* v5: Client reports that the `AUTH` exchange is not supported if the server sends `AUTH`
+  before `CONNACK`, the error was about a missing `CONNACK`
+
 * v5: Client publishes with `subscription_ids` fail with `EncodeError::MalformedPacket`,
   previously the server closed the connection [MQTT-3.3.4-6]
 

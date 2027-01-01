@@ -72,6 +72,8 @@ pub struct ConnectAck {
     /// Server Reference property, identifies another Server the Client should use.
     pub server_reference: Option<ByteString>,
     /// Authentication Method property, the name of the authentication method in use.
+    ///
+    /// The server does not send it unless the client sets `Connect::auth_method`.
     pub auth_method: Option<ByteString>,
     /// Authentication Data property, its content is defined by the authentication method.
     ///

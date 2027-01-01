@@ -338,6 +338,7 @@ where
                 let will = connect.last_will.as_ref().map(|w| (w.qos, w.retain));
                 let keep_alive = connect.keep_alive;
                 let request_response_info = connect.request_response_info;
+                let has_auth_method = connect.auth_method.is_some();
                 let peer_receive_max = connect.receive_max.map(NonZero::get);
                 if connect.session_expiry_interval_secs == 0 {
                     shared.set_zero_session_expiry();
@@ -352,6 +353,11 @@ where
                 // [MQTT-3.1.2-28]
                 if !request_response_info {
                     ack.packet.response_info = None;
+                }
+                // [MQTT-4.12.0-6]
+                if !has_auth_method {
+                    ack.packet.auth_method = None;
+                    ack.packet.auth_data = None;
                 }
 
                 if let Some(session) = ack.session {

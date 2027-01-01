@@ -97,8 +97,8 @@ impl<A: Address> Connect<A> {
     #[must_use]
     /// Set the authentication method and initial authentication data in `CONNECT`.
     ///
-    /// This does not enable an `AUTH` exchange; the connector expects `CONNACK`
-    /// as the first broker response.
+    /// Only methods that need no `AUTH` exchange are supported, connecting fails if the broker
+    /// responds with `AUTH`.
     pub fn auth(mut self, method: ByteString, data: Bytes) -> Self {
         self.pkt.auth_method = Some(method);
         self.pkt.auth_data = Some(data);

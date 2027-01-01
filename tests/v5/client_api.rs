@@ -143,6 +143,11 @@ fn bad_handshake_server(kind: u8) -> server::TestServer {
                 1 => {
                     let _ = io.send(Encoded::Packet(Packet::PingResponse), &codec).await;
                 }
+                // AUTH exchange
+                2 => {
+                    let auth = Packet::Auth(Box::default());
+                    let _ = io.send(Encoded::Packet(auth), &codec).await;
+                }
                 // publish packet instead of CONNACK
                 _ => {
                     let _ = io.send(Encoded::Publish(pkt_publish(), None), &codec).await;
@@ -160,9 +165,10 @@ fn bad_handshake_server(kind: u8) -> server::TestServer {
 /// HOW:
 /// - Connect through a custom underlying connector that counts its calls; assert one call and
 ///   an open client sink.
-/// - Use raw servers that close early or send a ping response or publish instead of a
+/// - Use raw servers that close early or send a ping response, `AUTH` or publish instead of a
 ///   connection acknowledgment.
-/// - Assert a disconnected error for early closure and protocol errors for unexpected packets.
+/// - Assert a disconnected error for early closure and protocol errors for unexpected packets;
+///   only the one for `AUTH` names the unsupported exchange.
 #[ntex::test]
 async fn test_client_connector() {
     let srv = server::test_server(async |_| {
@@ -189,7 +195,7 @@ async fn test_client_connector() {
     assert!(client.sink().is_open());
 
     // handshake failures
-    for kind in 0..3u8 {
+    for kind in 0..4u8 {
         let srv = bad_handshake_server(kind);
         let err = try_connect_client(client::Connect::new(srv.addr()).client_id("user"))
             .await
@@ -197,7 +203,10 @@ async fn test_client_connector() {
             .unwrap();
         match (kind, &*err) {
             (0, error::MqttClientError::Disconnected(None)) => (),
-            (1 | 2, error::MqttClientError::Protocol(_)) => (),
+            (1..=3, error::MqttClientError::Protocol(err)) => {
+                let auth = format!("{err:?}").contains("AUTH exchange before CONNACK");
+                assert_eq!(auth, kind == 2, "{err:?}");
+            }
             (_, err) => panic!("unexpected error for {kind}: {err:?}"),
         }
     }
