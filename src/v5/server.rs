@@ -336,6 +336,7 @@ where
                 // the application can change the packet
                 let will = connect.last_will.as_ref().map(|w| (w.qos, w.retain));
                 let keep_alive = connect.keep_alive;
+                let request_response_info = connect.request_response_info;
                 let peer_receive_max = connect.receive_max.map(NonZero::get);
                 if connect.session_expiry_interval_secs == 0 {
                     shared.set_zero_session_expiry();
@@ -346,6 +347,11 @@ where
                     .call(&self.svc, Connect::new(connect, size, io, st, shared))
                     .await
                     .map_err(|e| MqttError::Connect(MqttConnectError::Service(e)))?;
+
+                // [MQTT-3.1.2-28]
+                if !request_response_info {
+                    ack.packet.response_info = None;
+                }
 
                 if let Some(session) = ack.session {
                     let shared = ack.shared;

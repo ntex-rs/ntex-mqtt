@@ -793,6 +793,85 @@ async fn test_client_sink_connack_limits() {
     }
 }
 
+/// STATEMENT: A client publish with subscription identifiers fails without closing the
+/// connection, a server can send them.
+///
+/// HOW:
+/// - Let the server accept any QoS, record received topics, and answer each publish with one that
+///   has an identifier.
+/// - Use every client send method with an identifier; expect `MalformedPacket` and unchanged send
+///   credit.
+/// - Send a publish without identifiers; check that the server gets only this one, and the client
+///   receives the identifier of the answer.
+#[ntex::test]
+async fn test_client_sink_subscription_ids() {
+    let id = NonZeroU32::new(7).unwrap();
+    let log = Arc::new(Mutex::new(Vec::new()));
+    let log2 = log.clone();
+
+    let srv = server::test_server(async move |_| {
+        let log = log2.clone();
+        MqttServer::new(async move |con: &Session<St>| {
+            let sink = con.sink().clone();
+            let log = log.clone();
+            Ok::<_, Infallible>(fn_service(async move |p: Publish| {
+                log.lock().unwrap().push(p.publish_topic().to_owned());
+                sink.publish("answer")
+                    .properties(|props| props.subscription_ids.push(id))
+                    .send_at_most_once(Bytes::new())
+                    .await
+                    .unwrap();
+                Ok::<_, TestError>(p.ack())
+            }))
+        })
+        .build(async |msg: Connect| {
+            Ok::<_, TestError>(msg.ack(St).with(|ack| ack.max_qos = QoS::ExactlyOnce))
+        })
+    });
+
+    let answers = Rc::new(RefCell::new(Vec::new()));
+    let answers2 = answers.clone();
+    let client = connect_client(srv.addr()).await;
+    let sink = client.sink();
+    let router = client.resource("answer", async move |p: Publish| {
+        answers2
+            .borrow_mut()
+            .push(p.packet().properties.subscription_ids.clone());
+        Ok::<_, TestError>(p.ack())
+    });
+    rt::spawn(router.start_default());
+
+    let payload = Bytes::from_static(b"data");
+    let credit = sink.credit();
+    let err = error::SendPacketError::Encode(error::EncodeError::MalformedPacket);
+    let publish = || {
+        sink.publish("a")
+            .properties(|props| props.subscription_ids.push(id))
+    };
+
+    let res = publish().send_at_most_once(payload.clone()).await;
+    assert_eq!(res, Err(err));
+    let res = publish().stream_at_most_once(4).await;
+    assert_eq!(res.err(), Some(err));
+    let res = publish().send_at_least_once(payload.clone()).await;
+    assert_eq!(res.unwrap_err(), err);
+    let res = publish().send_at_least_once_no_block(payload.clone());
+    assert_eq!(res, Err(err));
+    let (fut, stream) = publish().stream_at_least_once(4);
+    let (res, sent) = join(fut, stream.send(payload.clone())).await;
+    assert_eq!(res.unwrap_err(), err);
+    assert_eq!(sent, Err(error::SendPacketError::StreamingCancelled));
+    let res = publish().send_exactly_once(payload.clone()).await;
+    assert_eq!(res.err(), Some(err));
+    assert_eq!(sink.credit(), credit);
+
+    sink.publish("b").send_at_least_once(payload).await.unwrap();
+    wait_until(|| !answers.borrow().is_empty()).await;
+    assert_eq!(*log.lock().unwrap(), ["b"]);
+    assert_eq!(*answers.borrow(), [[id]]);
+    assert!(sink.is_open());
+}
+
 /// STATEMENT: The maximum QoS and retain support sent in `CONNACK` limit only the client, the
 /// server can still send any publish.
 ///

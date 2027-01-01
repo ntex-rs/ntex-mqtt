@@ -56,6 +56,8 @@ pub struct ConnectAck {
     /// `None` means the Keep Alive requested in the CONNECT packet is used.
     pub server_keepalive_sec: Option<u16>,
     /// Response Information property, used as the basis for creating a Response Topic.
+    ///
+    /// The server does not send it unless the client sets `Connect::request_response_info`.
     pub response_info: Option<ByteString>,
     /// Server Reference property, identifies another Server the Client should use.
     pub server_reference: Option<ByteString>,

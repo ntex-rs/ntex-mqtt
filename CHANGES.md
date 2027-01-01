@@ -130,6 +130,12 @@
   so sending more than 256 KB failed by default. Adds `Codec::set_max_outbound_size()` for
   code that uses the codec directly
 
+* v5: Server does not send `response_info` in `CONNACK` unless the client requested it
+  [MQTT-3.1.2-28]
+
+* v5: Client publishes with `subscription_ids` fail with `EncodeError::MalformedPacket`,
+  previously the server closed the connection [MQTT-3.3.4-6]
+
 ## [10.0.2] - 2026-11-17
 
 * Decode input received together with a keep-alive or frame-read timer expiry before

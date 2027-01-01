@@ -619,7 +619,8 @@ impl MqttShared {
     ///
     /// Rejects a publish while another stream is open. A failed publish does not open a stream.
     /// A topic alias above the peer's maximum is removed, or rejected if the topic is empty.
-    /// A client publish is rejected if the server does not support its `QoS` or retain flag.
+    /// A client publish is rejected if the server does not support its `QoS` or retain flag,
+    /// or if it contains subscription identifiers.
     pub(super) fn encode_publish(
         &self,
         mut pkt: Publish,
@@ -640,13 +641,16 @@ impl MqttShared {
             pkt.properties.topic_alias = None;
         }
 
-        // [MQTT-3.2.2-11], [MQTT-3.2.2-14]
+        // [MQTT-3.2.2-11], [MQTT-3.2.2-14], [MQTT-3.3.4-6]
         if self.is_client() {
             if pkt.qos > self.max_qos() {
                 return Err(error::EncodeError::QosNotSupported);
             }
             if pkt.retain && !self.codec.retain_available() {
                 return Err(error::EncodeError::RetainNotSupported);
+            }
+            if !pkt.properties.subscription_ids.is_empty() {
+                return Err(error::EncodeError::MalformedPacket);
             }
         }
 

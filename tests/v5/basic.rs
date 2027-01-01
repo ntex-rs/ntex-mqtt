@@ -1239,6 +1239,52 @@ async fn test_handshake_unsupported_protocol_level() -> std::io::Result<()> {
     Ok(())
 }
 
+/// STATEMENT: Response Information is sent in `CONNACK` only if the client requested it.
+///
+/// HOW:
+/// - Set Response Information in accepted and refused acknowledgments, and the opposite request
+///   flag in the packet owned by the handshake service.
+/// - Connect with and without the request; assert the reason code and that only the received
+///   request counts.
+#[ntex::test]
+async fn test_handshake_response_info() {
+    use codec::ConnectAckReason::{NotAuthorized, Success};
+
+    for reason_code in [Success, NotAuthorized] {
+        let srv = server::test_server(async move |_| {
+            MqttServer::new(async |p: Publish| Ok::<_, TestError>(p.ack())).build(
+                async move |mut msg: Connect| {
+                    let requested = msg.packet().request_response_info;
+                    msg.packet_mut().request_response_info = !requested;
+                    let response_info = Some(ByteString::from_static("resp/"));
+                    Ok::<_, TestError>(if reason_code == Success {
+                        msg.ack(St).with(|ack| ack.response_info = response_info)
+                    } else {
+                        msg.fail_with(codec::ConnectAck {
+                            reason_code,
+                            response_info,
+                            ..Default::default()
+                        })
+                    })
+                },
+            )
+        });
+
+        for (requested, expected) in [(false, None), (true, Some("resp/"))] {
+            let io = srv.connect().await.unwrap();
+            let codec = codec::Codec::default();
+            let mut pkt = codec::Connect::default().client_id("user");
+            pkt.request_response_info = requested;
+            let Packet::ConnectAck(ack) = send_recv(&io, &codec, Encoded::Packet(pkt.into())).await
+            else {
+                panic!("CONNACK is expected");
+            };
+            assert_eq!(ack.reason_code, reason_code);
+            assert_eq!(ack.response_info.as_deref(), expected);
+        }
+    }
+}
+
 /// STATEMENT: Invalid will topics and will response topics are rejected before the handshake
 /// service is called.
 ///
