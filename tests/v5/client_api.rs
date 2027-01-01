@@ -640,6 +640,72 @@ async fn test_client_start_with_control() {
     wait_until(|| !sink.is_open()).await;
 }
 
+/// STATEMENT: A control service of a client router gets the reason the connection stopped, and
+/// its error is returned to the caller.
+///
+/// HOW:
+/// - Use a raw server that sends a routed and an unrouted publish, then a `PINGREQ`, which a
+///   server must not send.
+/// - Run the router with `start_with_control` and a control service that fails on `Stop`.
+/// - Assert the services called, the `UnexpectedPacket` reason, and the returned service error.
+#[ntex::test]
+async fn test_client_router_start_with_control() {
+    let srv = server::test_server(async |_| {
+        fn_service(async |io: ntex::io::Io| {
+            let codec = codec::Codec::default();
+            io.recv(&codec).await.unwrap().unwrap();
+            let ack = Packet::from(codec::ConnectAck::default());
+            io.send(Encoded::Packet(ack), &codec).await.unwrap();
+            for topic in ["routed", "other"] {
+                let pkt = pkt_publish_to(topic, QoS::AtMostOnce, None);
+                io.send(Encoded::Publish(pkt, Some(Bytes::new())), &codec)
+                    .await
+                    .unwrap();
+            }
+            io.send(Encoded::Packet(Packet::PingRequest), &codec)
+                .await
+                .unwrap();
+            let _ = io.recv(&codec).await;
+            Ok::<_, ()>(())
+        })
+    });
+
+    let client = connect_client(srv.addr()).await;
+    let log = Rc::new(RefCell::new(Vec::new()));
+    let (log2, log3, log4) = (log.clone(), log.clone(), log.clone());
+    let run = client
+        .resource("routed", async move |p: Publish| {
+            log2.borrow_mut()
+                .push(format!("route {}", p.publish_topic()));
+            Ok::<_, TestError>(p.ack())
+        })
+        .start_with_control(
+            fn_service(async move |msg: client::ProtocolMessage| match msg {
+                client::ProtocolMessage::Publish(p) => {
+                    let topic = p.packet().topic.clone();
+                    log3.borrow_mut().push(format!("protocol {topic}"));
+                    Ok::<_, TestError>(p.ack(codec::PublishAckReason::Success))
+                }
+                msg => panic!("{msg:?}"),
+            }),
+            fn_service(async move |msg: Control<TestError>| {
+                assert!(
+                    matches!(&msg, Control::Stop(Reason::Protocol(err))
+                        if format!("{err:?}").contains("UnexpectedPacket")),
+                    "{msg:?}"
+                );
+                log4.borrow_mut().push("stop".to_owned());
+                Err::<Option<Encoded>, _>("stopped")
+            }),
+        );
+    let res = timeout(Millis(5000), run).await.unwrap();
+    assert!(
+        matches!(res, Err(error::MqttError::Service("stopped"))),
+        "{res:?}"
+    );
+    assert_eq!(*log.borrow(), ["route routed", "protocol other", "stop"]);
+}
+
 /// Starts a raw server that records packets after the handshake and optionally answers ping
 /// requests.
 fn ping_server(answer: bool) -> (server::TestServer, Arc<Mutex<Vec<Packet>>>) {

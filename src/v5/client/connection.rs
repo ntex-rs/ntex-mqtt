@@ -352,6 +352,29 @@ where
         F: IntoService<S, Session<()>, ProtocolMessage>,
         S: Service<Session<()>, ProtocolMessage, Res = ProtocolMessageAck, Error = PErr> + 'static,
     {
+        self.start_with_control(
+            service,
+            control::DefaultControlService::<Err, codec::Encoded>::default(),
+        )
+        .await
+    }
+
+    /// Run the routed connection with custom protocol-message and connection-control services.
+    ///
+    /// Unrouted publications and protocol messages are delivered to the protocol-message
+    /// service. The control service handles connection events and errors, including the
+    /// reason the connection stopped, and its error type determines the returned
+    /// connection error.
+    pub async fn start_with_control<F, S, C>(
+        self,
+        service: F,
+        control: C,
+    ) -> Result<(), MqttError<C::Error>>
+    where
+        F: IntoService<S, Session<()>, ProtocolMessage>,
+        S: Service<Session<()>, ProtocolMessage, Res = ProtocolMessageAck, Error = PErr> + 'static,
+        C: Service<Session<()>, control::Control<PErr>, Res = Option<codec::Encoded>> + 'static,
+    {
         let sink = MqttSink::new(self.shared.clone());
         let _keepalive = start_keepalive(&sink, self.keepalive);
 
@@ -367,10 +390,7 @@ where
         );
         let control = Pipeline::new(
             Session::new((), sink, self.io.shared()),
-            ControlService::new(
-                control::DefaultControlService::<Err, codec::Encoded>::default(),
-                self.shared.clone(),
-            ),
+            ControlService::new(control, self.shared.clone()),
         );
 
         Dispatcher::new(self.io, self.shared, dispatcher, control).await

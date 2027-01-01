@@ -3396,6 +3396,71 @@ async fn test_client_start_with_control() -> std::io::Result<()> {
     Ok(())
 }
 
+/// STATEMENT: A control service of a client router gets the reason the connection stopped, and
+/// its error is returned to the caller.
+///
+/// HOW:
+/// - Use a raw server that sends a routed and an unrouted publish, then a `PINGREQ`, which a
+///   server must not send.
+/// - Run the router with `start_with_control` and a control service that fails on `Stop`.
+/// - Assert the services called, the `UnexpectedPacket` reason, and the returned service error.
+#[ntex::test]
+async fn test_client_router_start_with_control() {
+    let srv = raw_server(async |io: ntex::io::Io, codec: codec::Codec| {
+        io.send(connect_ack(), &codec).await.unwrap();
+        for topic in ["routed", "other"] {
+            let pkt = codec::Publish {
+                qos: QoS::AtMostOnce,
+                topic: ByteString::from_static(topic),
+                packet_id: None,
+                ..pkt_publish()
+            };
+            io.send(Encoded::Publish(pkt, Some(Bytes::new())), &codec)
+                .await
+                .unwrap();
+        }
+        io.send(Encoded::Packet(Packet::PingRequest), &codec)
+            .await
+            .unwrap();
+        let _ = io.recv(&codec).await;
+    });
+
+    let client = connect_client(srv.addr()).await;
+    let log = Rc::new(RefCell::new(Vec::new()));
+    let (log2, log3, log4) = (log.clone(), log.clone(), log.clone());
+    let run = client
+        .resource("routed", async move |p: Publish| {
+            log2.borrow_mut()
+                .push(format!("route {}", p.publish_topic()));
+            Ok::<_, TestError>(())
+        })
+        .start_with_control(
+            fn_service(async move |msg: client::ProtocolMessage| match msg {
+                client::ProtocolMessage::Publish(p) => {
+                    let topic = p.packet().topic.clone();
+                    log3.borrow_mut().push(format!("protocol {topic}"));
+                    Ok::<_, TestError>(p.ack())
+                }
+                msg => panic!("{msg:?}"),
+            }),
+            fn_service(async move |msg: Control<TestError>| {
+                assert!(
+                    matches!(&msg, Control::Stop(Reason::Protocol(err))
+                        if format!("{err:?}").contains("UnexpectedPacket")),
+                    "{msg:?}"
+                );
+                log4.borrow_mut().push("stop".to_owned());
+                Err::<Option<Encoded>, _>("stopped")
+            }),
+        );
+    let res = ntex::time::timeout(Millis(5000), run).await.unwrap();
+    assert!(
+        matches!(res, Err(ntex_mqtt::error::MqttError::Service("stopped"))),
+        "{res:?}"
+    );
+    assert_eq!(*log.borrow(), ["route routed", "protocol other", "stop"]);
+}
+
 /// STATEMENT: The server protocol service can explicitly acknowledge subscriptions, unsubscriptions, and QoS 2 releases.
 ///
 /// HOW:

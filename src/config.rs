@@ -108,8 +108,6 @@ pub struct MqttServiceConfig {
     pub(crate) max_topic_alias: u16,
     /// Outgoing in-flight publish count before handshake overrides, `None` if not configured.
     pub(crate) max_send: Option<u16>,
-    /// Reserved outgoing byte limit and low-water mark; currently unused.
-    pub(crate) max_send_size: (u32, u32),
     /// Minimum bytes accumulated before emitting an incoming payload chunk.
     pub(crate) min_chunk_size: u32,
     /// Unread streaming-payload byte threshold that pauses connection reads.
@@ -153,7 +151,6 @@ impl MqttServiceConfig {
             max_qos: QoS::AtLeastOnce,
             max_size: 256 * 1024,
             max_send: None,
-            max_send_size: (65535, 512),
             max_receive: 16,
             max_receive_size: 65535,
             max_queue: 64,
@@ -329,11 +326,12 @@ impl MqttServiceConfig {
     }
 
     #[must_use]
-    /// Store the reserved outgoing message size limit in bytes.
-    ///
-    /// Note: this value is not used at the moment.
-    pub fn set_max_send_size(mut self, val: u32) -> Self {
-        self.max_send_size = (val, val / 10);
+    /// Has no effect, use `IoConfig::set_write_backpressure()` to limit buffered output.
+    #[deprecated(
+        since = "10.1.0",
+        note = "has no effect, use `IoConfig::set_write_backpressure()` to limit buffered output"
+    )]
+    pub fn set_max_send_size(self, _: u32) -> Self {
         self
     }
 
@@ -421,7 +419,7 @@ mod tests {
     ///
     /// HOW:
     /// - Build a configuration with nondefault values for every setter.
-    /// - Assert all stored limits, the outgoing low-water mark, timeout values, and configuration name.
+    /// - Assert all stored limits, timeout values, and configuration name.
     #[test]
     fn setters() {
         let cfg = MqttServiceConfig::default()
@@ -432,7 +430,6 @@ mod tests {
             .set_max_queue(4)
             .set_max_topic_alias(5)
             .set_max_send(6)
-            .set_max_send_size(70)
             .set_min_chunk_size(8)
             .set_max_payload_buffer_size(9)
             .set_handle_qos_after_disconnect(Some(QoS::AtMostOnce))
@@ -448,7 +445,6 @@ mod tests {
         assert_eq!(cfg.max_queue, 4);
         assert_eq!(cfg.max_topic_alias, 5);
         assert_eq!(cfg.max_send, Some(6));
-        assert_eq!(cfg.max_send_size, (70, 7));
         assert_eq!(cfg.min_chunk_size, 8);
         assert_eq!(cfg.max_payload_buffer_size, 9);
         assert_eq!(cfg.handle_qos_after_disconnect, Some(QoS::AtMostOnce));

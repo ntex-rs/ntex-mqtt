@@ -49,7 +49,7 @@ impl<St, E> Service<St, ProtocolMessage> for DefaultProtoSrv<E> {
             // `QoS 2` publish is already handled by publish service [MQTT-4.3.3-11]
             ProtocolMessage::PublishRelease(pkt) => Ok(pkt.ack()),
             _ => {
-                log::warn!("MQTT5 Control service is not configured, pkt: {pkt:?}");
+                log::warn!("MQTT5 Protocol service is not configured, pkt: {pkt:?}");
                 Ok(pkt.disconnect_with(super::codec::Disconnect::new(
                     super::codec::DisconnectReasonCode::UnspecifiedError,
                 )))

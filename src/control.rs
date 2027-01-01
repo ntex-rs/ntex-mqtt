@@ -152,7 +152,9 @@ impl PeerGone {
     }
 }
 
-/// Default control service that logs unconfigured requests and returns no packet.
+/// Default control service, it ignores control messages and returns no packet.
+///
+/// A v5 connection stopped by an error still sends the default `DISCONNECT` packet.
 #[derive(Debug)]
 pub struct DefaultControlService<E, R>(PhantomData<(E, R)>);
 
@@ -179,7 +181,6 @@ impl<St, E, Req, R> Service<St, Req> for DefaultControlService<E, R> {
     type Error = E;
 
     async fn call(&self, _: Req, _: Ctx<'_, Self, St>) -> Result<Self::Res, Self::Error> {
-        log::warn!("MQTT5 Control service is not configured");
         Ok(None)
     }
 }
