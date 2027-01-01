@@ -148,6 +148,9 @@
 * v5: Successful `PUBACK`, `PUBREC`, `PUBREL` and `PUBCOMP` without properties are encoded in
   4 bytes instead of 6, the reason code and property length are omitted
 
+* v3, v5: Keep the keep-alive timer registered while a packet is handled, previously it
+  was removed and registered again for every packet
+
 ## [10.0.2] - 2026-11-17
 
 * Decode input received together with a keep-alive or frame-read timer expiry before
