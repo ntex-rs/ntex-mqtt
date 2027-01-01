@@ -10,6 +10,9 @@ use crate::v5::codec::{UserProperties, encode};
 /// Byte count of the packet identifier and explicit reason code before acknowledgment properties.
 const HEADER_LEN: u32 = 2 + 1; // packet id + reason code
 
+/// Byte count of a successful acknowledgment without properties, only the packet identifier is sent.
+const SHORT_LEN: u32 = 2;
+
 /// PUBACK/PUBREC message content
 #[derive(Debug, PartialEq, Eq, Clone)]
 pub struct PublishAck {
@@ -103,6 +106,14 @@ impl PublishAck {
 
         Ok(ack)
     }
+
+    /// Success without properties is encoded as the packet identifier only,
+    /// (MQTT 5.0, 3.4.2.1, 3.5.2.1)
+    fn is_short_form(&self) -> bool {
+        self.reason_code == PublishAckReason::Success
+            && self.properties.is_empty()
+            && self.reason_string.is_none()
+    }
 }
 
 impl Default for PublishAck {
@@ -147,6 +158,14 @@ impl PublishAck2 {
 
         Ok(ack)
     }
+
+    /// Success without properties is encoded as the packet identifier only,
+    /// (MQTT 5.0, 3.6.2.1, 3.7.2.1)
+    fn is_short_form(&self) -> bool {
+        self.reason_code == PublishAck2Reason::Success
+            && self.properties.is_empty()
+            && self.reason_string.is_none()
+    }
 }
 
 impl Default for PublishAck2 {
@@ -162,6 +181,10 @@ impl Default for PublishAck2 {
 
 impl encode::EncodeLtd for PublishAck {
     fn encoded_size(&self, limit: u32) -> usize {
+        if self.is_short_form() {
+            return SHORT_LEN as usize;
+        }
+
         let prop_len = ack_props::encoded_size(
             &self.properties,
             &self.reason_string,
@@ -172,6 +195,9 @@ impl encode::EncodeLtd for PublishAck {
 
     fn encode(&self, buf: &mut BytePages, size: u32) -> Result<(), EncodeError> {
         self.packet_id.get().encode(buf)?;
+        if size == SHORT_LEN {
+            return Ok(());
+        }
         buf.put_u8(self.reason_code.into());
         ack_props::encode(
             &self.properties,
@@ -186,6 +212,11 @@ impl encode::EncodeLtd for PublishAck {
 impl encode::EncodeLtd for PublishAck2 {
     fn encoded_size(&self, limit: u32) -> usize {
         const HEADER_LEN: u32 = 2 + 1; // fixed header + packet id + reason code
+
+        if self.is_short_form() {
+            return SHORT_LEN as usize;
+        }
+
         let prop_len = ack_props::encoded_size(
             &self.properties,
             &self.reason_string,
@@ -196,6 +227,9 @@ impl encode::EncodeLtd for PublishAck2 {
 
     fn encode(&self, buf: &mut BytePages, size: u32) -> Result<(), EncodeError> {
         self.packet_id.get().encode(buf)?;
+        if size == SHORT_LEN {
+            return Ok(());
+        }
         buf.put_u8(self.reason_code.into());
         ack_props::encode(&self.properties, &self.reason_string, buf, size - 3)?;
         Ok(())
@@ -206,6 +240,7 @@ impl encode::EncodeLtd for PublishAck2 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::v5::codec::encode::EncodeLtd;
     use test_case::test_case;
 
     /// STATEMENT: Publish acknowledgment decoding supports omitted defaults and populated diagnostic properties.
@@ -241,6 +276,66 @@ mod tests {
             })
         );
         assert_eq!(input.len(), 0);
+    }
+
+    /// STATEMENT: Only a successful acknowledgment without properties omits its reason code and property length.
+    ///
+    /// HOW:
+    /// - Encode both acknowledgment formats with and without an error reason, a reason string and a user property.
+    /// - Compare the selected size and exact body bytes, then decode them back to the original value.
+    #[test_case(true, None, vec![], b"\x00\x07", b"\x00\x07"; "success")]
+    #[test_case(false, None, vec![], b"\x00\x07\x87\x00", b"\x00\x07\x92\x00"; "error")]
+    #[test_case(true, Some("r"), vec![], b"\x00\x07\x00\x04\x1f\x00\x01r", b"\x00\x07\x00\x04\x1f\x00\x01r"; "reason_string")]
+    #[test_case(true, None, vec![("k", "v")], b"\x00\x07\x00\x07\x26\x00\x01k\x00\x01v", b"\x00\x07\x00\x07\x26\x00\x01k\x00\x01v"; "user_property")]
+    fn publish_ack_short_form(
+        success: bool,
+        reason_string: Option<&'static str>,
+        properties: Vec<(&'static str, &'static str)>,
+        receipt_body: &[u8],
+        release_body: &[u8],
+    ) {
+        fn encode(ack: &impl EncodeLtd) -> Bytes {
+            let size = ack.encoded_size(u32::MAX);
+            let mut buf = BytePages::default();
+            ack.encode(&mut buf, u32::try_from(size).unwrap()).unwrap();
+            assert_eq!(buf.len(), size);
+            buf.freeze()
+        }
+
+        let packet_id = NonZeroU16::new(7).unwrap();
+        let properties: UserProperties = properties
+            .into_iter()
+            .map(|(k, v)| (k.into(), v.into()))
+            .collect();
+        let reason_string = reason_string.map(ByteString::from);
+
+        let ack = PublishAck {
+            packet_id,
+            reason_code: if success {
+                PublishAckReason::Success
+            } else {
+                PublishAckReason::NotAuthorized
+            },
+            properties: properties.clone(),
+            reason_string: reason_string.clone(),
+        };
+        let mut body = encode(&ack);
+        assert_eq!(&body[..], receipt_body);
+        assert_eq!(PublishAck::decode(&mut body), Ok(ack));
+
+        let ack = PublishAck2 {
+            packet_id,
+            reason_code: if success {
+                PublishAck2Reason::Success
+            } else {
+                PublishAck2Reason::PacketIdNotFound
+            },
+            properties,
+            reason_string,
+        };
+        let mut body = encode(&ack);
+        assert_eq!(&body[..], release_body);
+        assert_eq!(PublishAck2::decode(&mut body), Ok(ack));
     }
 
     /// STATEMENT: Publish acknowledgments reject a zero identifier and a truncated property block.

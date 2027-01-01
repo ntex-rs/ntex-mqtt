@@ -1650,7 +1650,7 @@ mod tests {
                 drop(received);
             }
             sleep(Millis(50)).await;
-            assert_eq!(client.read_any(), b"\x62\x04\x00\x01\x00\x00".as_ref());
+            assert_eq!(client.read_any(), b"\x62\x02\x00\x01".as_ref());
 
             let mut publish = pin!(sink.publish("b").send_at_least_once(Bytes::new()));
             assert!(is_pending(&mut publish).await);
@@ -1958,10 +1958,7 @@ mod tests {
                 Some(r2)
             };
             let buf = client.read().await.unwrap();
-            assert_eq!(
-                buf,
-                Bytes::from_static(b"\x62\x04\x00\x01\x00\x00\x62\x04\x00\x02\x00\x00")
-            );
+            assert_eq!(buf, Bytes::from_static(b"\x62\x02\x00\x01\x62\x02\x00\x02"));
 
             assert_eq!(shared.pkt_ack(comp(1)), Ok(()));
             assert_eq!(shared.pkt_ack(comp(2)), Ok(()));
@@ -2044,7 +2041,7 @@ mod tests {
             assert!(is_pending(&mut r).await);
             assert_eq!(
                 timeout(Millis(1000), client.read()).await.unwrap().unwrap(),
-                Bytes::from_static(b"\x62\x04\x00\x01\x00\x00")
+                Bytes::from_static(b"\x62\x02\x00\x01")
             );
             assert_eq!(shared.pkt_ack(comp(1)), Ok(()));
             assert_eq!(timeout(Millis(1000), r).await, Ok(Ok(())));
@@ -2287,10 +2284,7 @@ mod tests {
         stream.send(Bytes::from_static(b"ef")).await.unwrap();
         assert!(!shared.is_streaming());
         let buf = client.read().await.unwrap();
-        assert_eq!(
-            buf,
-            Bytes::from_static(b"ef\xc0\x00\x40\x04\x00\x01\x00\x00")
-        );
+        assert_eq!(buf, Bytes::from_static(b"ef\xc0\x00\x40\x02\x00\x01"));
 
         // completed payload releases the waiting publish
         qos0.await.unwrap();
@@ -2314,7 +2308,7 @@ mod tests {
         /// Expected encoded publish packet, or its fixed-header byte in packet-type assertions.
         const PUBLISH: &[u8] = b"\x34\x06\x00\x01a\x00\x01\x00";
         /// Expected encoded `PublishRelease` packet for identifier `1`.
-        const PUBREL: &[u8] = b"\x62\x04\x00\x01\x00\x00";
+        const PUBREL: &[u8] = b"\x62\x02\x00\x01";
 
         // PUBREC received before or after the future is dropped
         for delivered in [false, true] {
@@ -2854,7 +2848,7 @@ mod tests {
             assert!(is_pending(&mut b).await);
             assert_eq!(
                 written(&client).await,
-                Bytes::from_static(&[0x62, 0x04, 0x00, 0x01, 0x00, 0x00])
+                Bytes::from_static(&[0x62, 0x02, 0x00, 0x01])
             );
 
             assert_eq!(
@@ -3078,7 +3072,7 @@ mod tests {
             assert_eq!(
                 written(&client).await,
                 Bytes::from_static(
-                    b"\x34\x06\x00\x01a\x00\x01\x00\x32\x06\x00\x01a\x00\x02\x00\x62\x04\x00\x01\x00\x00"
+                    b"\x34\x06\x00\x01a\x00\x01\x00\x32\x06\x00\x01a\x00\x02\x00\x62\x02\x00\x01"
                 )
             );
 
