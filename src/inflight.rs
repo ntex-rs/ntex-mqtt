@@ -1139,7 +1139,7 @@ mod tests {
             spawn_msg(&srv, Msg::Publish(id)).await;
         }
         assert_eq!(log.borrow().len(), 2);
-        // nothing waits for a slot, the chunk is processed
+        // three publishes wait for a slot, the chunk waits behind them
         spawn_msg(&srv, Msg::Chunk(0)).await;
         assert_eq!(log.borrow().len(), 2);
 

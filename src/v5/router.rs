@@ -18,6 +18,9 @@ type HandlerService<AppSt, E> = BoxService<Session<AppSt>, Publish, PublishAck, 
 ///
 /// Unmatched topics use a required default handler. Matching updates the publish
 /// routing path with captured parameters; handler readiness gates the entire router.
+///
+/// A leading `/` is ignored: `a` and `/a` are one resource, although they are
+/// different MQTT topics.
 pub struct Router<AppSt, Err> {
     /// Topic patterns mapped to indices in the handler factory list.
     router: RouterBuilder<usize>,
@@ -60,7 +63,8 @@ where
     ///
     /// # Panics
     ///
-    /// Panics if a pattern has malformed dynamic segments or invalid regular expressions.
+    /// Panics if a pattern has malformed dynamic segments, invalid regular expressions,
+    /// or repeats a parameter name.
     pub fn resource<T, F, U>(mut self, address: T, service: F) -> Self
     where
         T: IntoPattern,

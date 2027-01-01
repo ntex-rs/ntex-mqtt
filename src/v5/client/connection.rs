@@ -105,11 +105,16 @@ impl Client {
     /// Register a publish handler for a topic path pattern.
     ///
     /// Patterns use `ntex_router` syntax, not MQTT subscription-filter syntax.
+    /// A leading `/` is ignored, `a` and `/a` are the same resource.
     /// This does not send a subscription to the broker.
+    ///
+    /// A handler error that converts to [`PublishAck`] is sent as the acknowledgement,
+    /// any other error stops the connection.
     ///
     /// # Panics
     ///
-    /// Panics if a supplied pattern is invalid for `ntex_router`.
+    /// Panics if a supplied pattern is invalid for `ntex_router` or repeats a
+    /// parameter name.
     pub fn resource<T, F, U, E>(self, address: T, service: F) -> ClientRouter<E, U::Error>
     where
         T: IntoPattern,
@@ -172,6 +177,9 @@ impl Client {
     /// Returned acknowledgements are applied by the dispatcher. The default control
     /// service handles connection events and errors; the future completes when
     /// the connection closes.
+    ///
+    /// Returns `Ok(())` after a protocol or service error too, use
+    /// [`start_with_control`](Self::start_with_control) to receive them.
     pub async fn start<F, S>(self, service: F) -> Result<(), MqttError<()>>
     where
         F: IntoService<S, Session<()>, ProtocolMessage> + 'static,
@@ -205,8 +213,8 @@ impl Client {
     /// Run the connection with custom protocol-message and connection-control services.
     ///
     /// Publications are delivered to the protocol-message service. The control
-    /// service handles connection events and errors, and its error type determines
-    /// the returned connection error.
+    /// service handles connection events and errors, including the reason the
+    /// connection stopped. An error is returned only if the control service fails.
     pub async fn start_with_control<F, S, C, E>(
         self,
         service: F,
@@ -290,11 +298,16 @@ where
     /// Register a publish handler for a topic path pattern.
     ///
     /// Patterns use `ntex_router` syntax, not MQTT subscription-filter syntax.
+    /// A leading `/` is ignored, `a` and `/a` are the same resource.
     /// This does not send a subscription to the broker.
+    ///
+    /// A handler error that converts to [`PublishAck`] is sent as the acknowledgement,
+    /// any other error stops the connection.
     ///
     /// # Panics
     ///
-    /// Panics if a supplied pattern is invalid for `ntex_router`.
+    /// Panics if a supplied pattern is invalid for `ntex_router` or repeats a
+    /// parameter name.
     pub fn resource<T, F, S>(mut self, address: T, service: F) -> Self
     where
         T: IntoPattern,
@@ -347,6 +360,9 @@ where
     /// Returned acknowledgements are applied by the dispatcher. The default control
     /// service handles connection events and errors; the future completes when
     /// the connection closes.
+    ///
+    /// Returns `Ok(())` after a protocol or service error too, use
+    /// [`start_with_control`](Self::start_with_control) to receive them.
     pub async fn start<F, S>(self, service: F) -> Result<(), MqttError<Err>>
     where
         F: IntoService<S, Session<()>, ProtocolMessage>,
@@ -363,8 +379,8 @@ where
     ///
     /// Unrouted publications and protocol messages are delivered to the protocol-message
     /// service. The control service handles connection events and errors, including the
-    /// reason the connection stopped, and its error type determines the returned
-    /// connection error.
+    /// reason the connection stopped. An error is returned only if the control service
+    /// fails.
     pub async fn start_with_control<F, S, C>(
         self,
         service: F,
@@ -884,6 +900,7 @@ mod tests {
     ///
     /// HOW:
     /// - Start the client in every supported way with a 2 second keep-alive and wait for `PINGREQ`.
+    ///   `start` of the router covers its `start_with_control`.
     /// - Close the peer, or drop the running client.
     /// - Assert the connection state is released well before the next ping is due.
     #[ntex::test]

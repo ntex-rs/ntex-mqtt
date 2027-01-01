@@ -61,10 +61,11 @@ async fn publish(
         log::info!("client is subscribed to topic, sending echo");
 
         let payload = publish.read_all().await.unwrap();
+        // do not wait for an acknowledgement in a handler, it can stall the connection
         session
             .sink
             .publish(publish.packet().topic.clone())
-            .send_at_least_once(payload)
+            .send_at_most_once(payload)
             .await
             .unwrap();
     }
@@ -83,12 +84,18 @@ async fn protocol_service(
             // store subscribed topics in session, publish service uses this list for echos
             s.iter_mut().for_each(|mut s| {
                 st.subscriptions.borrow_mut().push(s.topic().clone());
-                s.confirm(v5::QoS::AtLeastOnce);
+                // echos are sent with QoS 0
+                s.confirm(v5::QoS::AtMostOnce);
             });
 
             Ok(s.ack())
         }
-        v5::ProtocolMessage::Unsubscribe(s) => Ok(s.ack()),
+        v5::ProtocolMessage::Unsubscribe(s) => {
+            s.iter()
+                .for_each(|topic| st.subscriptions.borrow_mut().retain(|t| t != topic));
+
+            Ok(s.ack())
+        }
         v5::ProtocolMessage::Ping(p) => Ok(p.ack()),
         _ => Ok(msg.ack()),
     }

@@ -358,7 +358,7 @@ async fn after_hanging_subscribe() {
 ///
 /// HOW:
 /// - Send two `PUBLISH` and a `DISCONNECT` at once, the publish handler never completes. The v3
-///   server handles one publish at a time, the disconnect waits behind the second one.
+///   server is limited to one publish at a time, the disconnect waits behind the second one.
 /// - Assert the publish handler is cancelled before the disconnect is handled in v3, and after
 ///   the stop message in v5.
 #[ntex::test]
@@ -400,7 +400,8 @@ async fn write_backpressure() {
     assert_eq!(v5::run(case).await, expected);
 }
 
-/// STATEMENT: The wait for a protocol service that is not ready is limited.
+/// STATEMENT: A disconnect waits up to two io shutdown timeouts, 2 seconds here, for a protocol
+/// service that is not ready.
 ///
 /// HOW:
 /// - Send `DISCONNECT` to a service that becomes ready after 1.5 seconds, or never.

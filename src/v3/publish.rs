@@ -119,12 +119,13 @@ impl Publish {
     #[inline]
     /// Consume and collect all remaining payload bytes.
     ///
-    /// Bytes consumed by earlier reads are not included.
+    /// Bytes consumed by earlier reads are not included. Returns
+    /// [`PayloadError::Consumed`] if no unread chunk remains.
     pub async fn read_all(&self) -> Result<Bytes, PayloadError> {
         self.payload.read_all().await
     }
 
-    /// Take the payload out of the message, leaving an empty `Payload` behind.
+    /// Take the payload out of the message, leaving a consumed `Payload` behind.
     pub fn take_payload(&mut self) -> Payload {
         mem::take(&mut self.payload)
     }

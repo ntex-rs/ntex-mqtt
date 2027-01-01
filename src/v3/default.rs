@@ -60,7 +60,7 @@ impl<St, E> Service<St, ProtocolMessage> for DefaultProtoSrv<E> {
 /// Service that limits in-flight incoming packets.
 ///
 /// Limits in-flight publications (`max_receive`, default 16) and pauses reads when
-/// all in-flight packet bodies exceed `max_receive_size` bytes (default 64 KiB).
+/// all in-flight packet bodies exceed `max_receive_size` bytes (default 65,535).
 /// Acknowledgments and pings bypass the publish-count limit. Byte limiting is
 /// temporarily bypassed while receiving a streamed payload so it can finish.
 pub struct InFlightService;

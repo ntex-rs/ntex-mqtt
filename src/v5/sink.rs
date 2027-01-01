@@ -34,8 +34,9 @@ impl MqttSink {
 
     /// Returns whether the connection is active.
     ///
-    /// Returns `false` as soon as the connection starts closing, either
-    /// locally or because the peer has gone. Buffered data may still be flushing.
+    /// Returns `false` as soon as the connection starts closing locally or its
+    /// transport fails. Buffered data may still be flushing. If the peer closes its
+    /// side, the sink stays open until the dispatcher has handled the received data.
     #[inline]
     pub fn is_open(&self) -> bool {
         self.0.is_active()
@@ -62,7 +63,8 @@ impl MqttSink {
 
     /// Returns the number of available acknowledged-publish send slots.
     ///
-    /// The peer's receive maximum limits `QoS 1` and `QoS 2` publishes.
+    /// The smaller of the configured in-flight limit and the peer's receive maximum
+    /// limits `QoS 1` and `QoS 2` publishes.
     /// Slots reserved for waiting sends are excluded; `QoS 0`, subscriptions,
     /// and unsubscriptions do not consume this credit.
     #[inline]
@@ -253,6 +255,9 @@ impl fmt::Debug for MqttSink {
 }
 
 /// Builder for one publish packet, with payload and `QoS` chosen by its send method.
+///
+/// Sending fails with [`EncodeError::MalformedPacket`] if the topic or a property is
+/// not valid, or if a packet identifier or `dup` is set for a `QoS 0` send.
 ///
 /// A topic alias above the peer's Topic Alias Maximum is removed if the topic is present.
 /// If the topic is empty, sending fails with [`EncodeError::OverMaxTopicAlias`].
@@ -473,7 +478,8 @@ impl PublishBuilder {
     /// the header, then waits for `PublishAck`. Send exactly `size` payload bytes
     /// in sequential chunks; no chunks are needed for zero.
     /// This call immediately enters the send-credit queue, even before the future
-    /// is polled.
+    /// is polled. Later acknowledged sends wait until the header is encoded or the
+    /// future is dropped.
     /// Dropping the sender before the header is encoded cancels the send. After
     /// that, dropping it with remaining bytes terminates the connection, even if no
     /// chunk was sent. An already active stream can cause [`EncodeError::ExpectPayload`].
@@ -713,13 +719,18 @@ impl PublishReceived {
     /// Queues `PublishRelease` and waits for `PublishComplete`.
     ///
     /// Returns [`SendPacketError::UnexpectedRelease`] if `PublishReceived` rejected
-    /// the publish with a reason code of `0x80` or greater, or if the release is
-    /// no longer registered.
+    /// the publish with a reason code of `0x80` or greater, or if the peer has already
+    /// sent `PublishComplete`.
     /// Returns [`SendPacketError::Encode`] if the reason string or user properties
     /// are invalid; `PublishRelease` is then sent without them and the publish still
     /// completes.
+    /// The reason code of `PublishComplete` is not reported, `PacketIdNotFound`
+    /// returns `Ok(())` too.
     /// Completion releases the in-flight credit. Dropping the future after encoding
     /// does not retract the release packet.
+    ///
+    /// Awaiting `PublishComplete` in a handler of the same connection can stall, see
+    /// [read pause](crate::MqttServiceConfig#read-pause).
     pub async fn release(mut self) -> Result<(), SendPacketError> {
         let ack = self.result.take().unwrap();
         if self.is_rejected() {
@@ -772,6 +783,8 @@ impl fmt::Debug for SubscribeBuilder {
 impl SubscribeBuilder {
     /// Sets the subscription packet identifier instead of generating one when sending.
     ///
+    /// Sending fails with [`SendPacketError::PacketIdInUse`] if `id` is in flight.
+    ///
     /// # Panics
     ///
     /// Panics if `id` is zero.
@@ -817,9 +830,14 @@ impl SubscribeBuilder {
     /// for individual failures. An acknowledgement with a different number of codes
     /// closes the connection.
     ///
+    /// Awaiting the acknowledgement in a handler of the same connection can stall, see
+    /// [read pause](crate::MqttServiceConfig#read-pause).
+    ///
     /// Only a client may send this packet; a server sink returns
-    /// [`SendPacketError::NotAllowed`]. A closed connection cancels the wait with
-    /// [`SendPacketError::Disconnected`].
+    /// [`SendPacketError::NotAllowed`]. Fails with [`EncodeError::MalformedPacket`] if
+    /// there are no topic filters, or a filter or a property is not valid. Returns
+    /// [`SendPacketError::Disconnected`] if the connection closes or the write-readiness
+    /// wait times out.
     pub async fn send(self) -> Result<codec::SubscribeAck, SendPacketError> {
         let shared = self.shared;
         let mut packet = self.packet;
@@ -875,6 +893,8 @@ impl fmt::Debug for UnsubscribeBuilder {
 impl UnsubscribeBuilder {
     /// Sets the unsubscription packet identifier instead of generating one when sending.
     ///
+    /// Sending fails with [`SendPacketError::PacketIdInUse`] if `id` is in flight.
+    ///
     /// # Panics
     ///
     /// Panics if `id` is zero.
@@ -919,9 +939,14 @@ impl UnsubscribeBuilder {
     /// for individual failures. An acknowledgement with a different number of codes
     /// closes the connection.
     ///
+    /// Awaiting the acknowledgement in a handler of the same connection can stall, see
+    /// [read pause](crate::MqttServiceConfig#read-pause).
+    ///
     /// Only a client may send this packet; a server sink returns
-    /// [`SendPacketError::NotAllowed`]. A closed connection cancels the wait with
-    /// [`SendPacketError::Disconnected`].
+    /// [`SendPacketError::NotAllowed`]. Fails with [`EncodeError::MalformedPacket`] if
+    /// there are no topic filters, or a filter or a property is not valid. Returns
+    /// [`SendPacketError::Disconnected`] if the connection closes or the write-readiness
+    /// wait times out.
     pub async fn send(self) -> Result<codec::UnsubscribeAck, SendPacketError> {
         let shared = self.shared;
         let mut packet = self.packet;
@@ -994,9 +1019,10 @@ impl StreamingPayload {
     ///
     /// Dropping the returned future while it waits for the header cancels the stream.
     ///
-    /// Returns [`SendPacketError::StreamingCancelled`] if the companion send future
-    /// fails or is dropped before the header is encoded, and
-    /// [`SendPacketError::Disconnected`] if the connection closes.
+    /// The first call returns [`SendPacketError::StreamingCancelled`] if the companion
+    /// send future fails or is dropped before the header is encoded, later calls return
+    /// [`EncodeError::UnexpectedPayload`]. Returns [`SendPacketError::Disconnected`] if
+    /// the connection closes.
     /// A chunk exceeding the remaining size returns [`EncodeError::OverPublishSize`]
     /// and terminates the connection. Sending after completion, including a
     /// chunk for a zero-size payload, returns [`EncodeError::UnexpectedPayload`].
@@ -1246,7 +1272,7 @@ mod tests {
     /// STATEMENT: Encoding a malformed request reports an encode error without writing a packet.
     ///
     /// HOW:
-    /// - Send malformed nonblocking publishes and empty subscription/unsubscription requests.
+    /// - Send a nonblocking publish to a wildcard topic and empty subscription/unsubscription requests.
     /// - Assert `MalformedPacket`, no peer bytes, and that the connection remains open.
     #[ntex::test]
     async fn test_builder_encode_errors() {

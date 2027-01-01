@@ -59,10 +59,10 @@ impl<St, E> Service<St, ProtocolMessage> for DefaultProtoSrv<E> {
 }
 
 #[derive(Copy, Clone, Debug)]
-/// Middleware limiting the total size of in-flight inbound publishes.
+/// Middleware limiting the total size of in-flight inbound packets.
 ///
 /// Uses `MqttServiceConfig::max_receive_size` (65,535 bytes by default), without
-/// a request-count limit. Payload chunks and disconnects retain ordered handling.
+/// a request-count limit.
 pub struct InFlightService;
 
 impl<S, AppSt> Middleware<S, Session<AppSt>> for InFlightService {

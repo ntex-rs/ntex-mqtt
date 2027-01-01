@@ -15,7 +15,8 @@ impl From<()> for ServerError {
     }
 }
 
-/// mqtt5 supports negative acks, so service error could be converted to PublishAck
+/// mqtt5 supports negative acks, a service error could be converted to `PublishAck`.
+/// This example returns the error instead, it closes the connection
 impl std::convert::TryFrom<ServerError> for v5::PublishAck {
     type Error = ServerError;
 
@@ -61,7 +62,7 @@ async fn main() -> std::io::Result<()> {
                 }),
             )
             .build(async move |msg: v5::Connect| {
-                log::info!("new mqtt v3 connection: {:?}", msg);
+                log::info!("new mqtt v5 connection: {:?}", msg);
                 Ok::<_, ServerError>(msg.ack(MySession))
             })
         })?

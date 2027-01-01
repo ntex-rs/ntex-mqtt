@@ -49,7 +49,7 @@ pub(super) struct ReadProgress {
     /// Bytes received during the current rate period, including bytes the
     /// codec consumed without producing a frame.
     pub(super) consumed: u32,
-    /// Remaining cumulative frame-read budget.
+    /// Remaining cumulative frame-read budget, unused if the configured one is zero.
     pub(super) max_timeout: Seconds,
 }
 
@@ -106,7 +106,8 @@ impl Timers {
     }
 
     /// Restarts rate tracking of a partial frame with a fresh period and
-    /// `max_timeout` budget, used when the service is not ready.
+    /// `max_timeout` budget, used while reading is paused: the service is not ready,
+    /// the response queue is full, or a filter pauses it.
     pub(super) fn reset_read(&mut self, cfg: &IoConfig) {
         if let (Some(params), Some(p)) = (cfg.frame_read_rate(), self.read.progress()) {
             p.consumed = 0;
@@ -118,7 +119,8 @@ impl Timers {
     ///
     /// A frame being read is bounded by the frame read rate, when one is
     /// configured. Otherwise keep-alive applies; MQTT keep-alive bounds the
-    /// time between complete control packets.
+    /// time between complete control packets. It does not apply while a complete
+    /// packet is handled (`handling`).
     pub(super) fn select(&self, cfg: &IoConfig, keepalive: bool, handling: bool) -> Timer {
         match self.read {
             ReadPhase::ReadingFrame(_) if cfg.frame_read_rate().is_some() => Timer::FrameRead,

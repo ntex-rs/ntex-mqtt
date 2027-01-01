@@ -56,9 +56,9 @@ async fn main() -> std::io::Result<()> {
     // std::env::set_var("RUST_LOG", "ntex=info,ntex_io=trace,ntex_mqtt=trace,openssl=trace");
     env_logger::init();
 
-    // create self-signed certificates using:
-    //   openssl req -x509 -nodes -subj '/CN=localhost' -newkey rsa:4096 -keyout examples/key8.pem -out examples/cert.pem -days 365 -keyform PEM
-    //   openssl rsa -in examples/key8.pem -out examples/key.pem
+    // the example uses the certificate of the tests, create a new self-signed one using:
+    //   openssl req -x509 -nodes -subj '/CN=localhost' -newkey rsa:4096 -keyout tests/key8.pem -out tests/cert.pem -days 365 -keyform PEM
+    //   openssl rsa -in tests/key8.pem -out tests/key.pem
     let mut builder = ssl::SslAcceptor::mozilla_intermediate(SslMethod::tls()).unwrap();
     builder
         .set_private_key_file("./tests/key.pem", SslFiletype::PEM)

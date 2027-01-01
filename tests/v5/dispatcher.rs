@@ -117,7 +117,7 @@ fn client_case(case: u8) -> (Vec<Out>, Vec<Packet>) {
                 ],
             )
         }
-        // a packet id that is in use is rejected, acks keep the receive order
+        // a packet id that is in use is rejected
         4 => (
             vec![
                 srv_publish("slow", QoS::AtLeastOnce, Some(1)),

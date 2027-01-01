@@ -136,7 +136,7 @@ where
     #[must_use]
     /// Replaces the dispatcher middleware stack.
     ///
-    /// This also removes the default in-flight publish-size limiter.
+    /// This also removes the default in-flight packet-size limiter.
     pub fn replace_middlewares<U>(self, mw: U) -> MqttServer<Im, AppSt, Err, E, Pub, P, U> {
         MqttServer {
             middleware: mw,
@@ -446,7 +446,7 @@ where
 
 /// Validates the will topic name and rejects wildcards in its response topic.
 ///
-/// Enforces MQTT 5.0 section 3.1.3.3 and [MQTT-3.3.2-14] in section 3.1.3.2.5.
+/// Enforces MQTT 5.0 section 3.1.3.3 and [MQTT-3.3.2-14] in section 3.1.3.2.6.
 fn check_will(connect: &mqtt::Connect) -> Result<(), SpecViolation> {
     let Some(will) = &connect.last_will else {
         return Ok(());

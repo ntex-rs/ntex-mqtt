@@ -19,7 +19,7 @@ MQTT Client/Server framework for [ntex](https://github.com/ntex-rs/ntex) with su
 ```toml
 [dependencies]
 ntex = "4"
-ntex-mqtt = "9"
+ntex-mqtt = "10"
 ```
 
 ## Server

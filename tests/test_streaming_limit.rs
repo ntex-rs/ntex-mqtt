@@ -248,9 +248,9 @@ macro_rules! version {
                 let (_srv, shared, io) = start();
                 send(&io, Some(b's'), b'a', 10_000, Vec::new());
 
-                // an ack is 4 to 6 bytes
+                // an ack is 4 bytes
                 let num = shared.wait_paused().await;
-                assert!((LIMIT / 6..=LIMIT / 4 + 1).contains(&num), "{num}");
+                assert_eq!(num, LIMIT / 4);
 
                 *shared.end.lock().unwrap() = Some(End::Send);
                 check_responses(&io, b"abcd", 10_000);

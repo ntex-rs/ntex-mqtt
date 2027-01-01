@@ -46,7 +46,7 @@ pub struct ProtocolMessageAck {
 pub(crate) enum ProtocolMessageKind {
     /// Produce no response packet.
     Nothing,
-    /// Reserved publish acknowledgment action; not produced by these message helpers.
+    /// Send PUBACK or PUBREC for a publication, produced by the client only.
     PublishAck(NonZeroU16),
     /// Finish an incoming `QoS 2` exchange with PUBCOMP.
     PublishRelease(NonZeroU16),
@@ -421,7 +421,6 @@ mod tests {
         );
         assert!(format!("{unsub:?}").contains("Unsubscribe"));
 
-        // Ping, Disconnect, WrBackpressure, Shutdown, PeerGone
         assert!(format!("{Ping:?}").contains("Ping"));
         assert!(format!("{Disconnect:?}").contains("Disconnect"));
     }

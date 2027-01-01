@@ -76,9 +76,8 @@ impl<A: Address> Connect<A> {
     #[must_use]
     /// Set the keep-alive interval in seconds.
     ///
-    /// Zero disables keep-alive and is the default. Values above `u16::MAX`
-    /// are truncated to their low 16 bits. The broker may override the interval
-    /// in its `CONNACK` packet.
+    /// Zero disables keep-alive and is the default. The broker may override the
+    /// interval in its `CONNACK` packet.
     pub fn keep_alive(mut self, val: Seconds) -> Self {
         self.pkt.keep_alive = val.seconds() as u16;
         self

@@ -14,7 +14,10 @@ pub(crate) const ERR_AUTH_NOT_SUP: &str = "Auth control message is not supported
 /// Errors from MQTT connection setup and application services.
 #[derive(Debug, thiserror::Error)]
 pub enum MqttError<E> {
-    /// Application service error (handshake, publish or control service)
+    /// Control service error, or handshake service error of a v3 server.
+    ///
+    /// Errors of the v5 handshake service are reported as [`MqttConnectError::Service`],
+    /// errors of publish and protocol services are passed to the control service.
     #[error("Service error")]
     Service(E),
     /// Connect error
@@ -36,7 +39,7 @@ pub enum MqttError<E> {
 /// Errors from MQTT connection handshakes.
 #[derive(Debug, thiserror::Error)]
 pub enum MqttConnectError<E> {
-    /// Handshake service error
+    /// Handshake service error of a v5 server, v3 reports [`MqttError::Service`]
     #[error("Connect service error")]
     Service(E),
     /// Protocol error
@@ -45,7 +48,8 @@ pub enum MqttConnectError<E> {
     /// Connect timeout
     #[error("Connect timeout")]
     Timeout,
-    /// Peer disconnect
+    /// Peer disconnect, a connection rejected by the handshake service, or no
+    /// server configured for the protocol version of the client
     #[error("Peer is disconnected, error: {:?}", _0)]
     Disconnected(Option<io::Error>),
 }
@@ -53,7 +57,7 @@ pub enum MqttConnectError<E> {
 /// Errors related to protocol dispatcher
 #[derive(Debug, thiserror::Error)]
 pub enum DispatcherError<E> {
-    /// Application service error (publish or control service)
+    /// Application service error (publish or protocol service)
     #[error("Service error")]
     Service(E),
     /// Protocol violations error
@@ -230,6 +234,8 @@ pub enum SpecViolation {
     #[error("[MQTT-3.8.3-4] No Local is set on a Shared Subscription")]
     Subs_3_8_3_4,
     /// Number of reason codes in SUBACK differs from the number of topic filters in SUBSCRIBE
+    ///
+    /// The number is from MQTT 5.0, it is [MQTT-3.8.4-5] in MQTT 3.1.1.
     #[error("[MQTT-3.8.4-6] SUBACK does not contain a reason code for each topic filter")]
     Suback_3_8_4_6,
     /// Number of reason codes in UNSUBACK differs from the number of topic filters in UNSUBSCRIBE
@@ -513,7 +519,7 @@ pub enum DecodeError {
     /// String field does not contain valid UTF-8 data.
     #[error("utf8 error")]
     Utf8Error,
-    /// Packet contains more data than expected
+    /// Payload chunk without a publish packet that it belongs to
     #[error("Unexpected payload")]
     UnexpectedPayload,
 }
@@ -521,7 +527,8 @@ pub enum DecodeError {
 /// Errors which can occur during packet encoding
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash, thiserror::Error)]
 pub enum EncodeError {
-    /// Packet is bigger than the Maximum Packet Size advertised by the peer
+    /// Packet is bigger than the Maximum Packet Size advertised by a v5 peer,
+    /// or than the protocol maximum
     #[error("Packet is bigger than peer's Maximum Packet Size")]
     OverMaxPacketSize,
     /// Topic is empty and its alias is bigger than the Topic Alias Maximum advertised by the peer
@@ -548,7 +555,7 @@ pub enum EncodeError {
     /// Packet id is missing for a packet that requires it
     #[error("Packet id is required")]
     PacketIdRequired,
-    /// Payload is set for a packet that does not allow it
+    /// Payload chunk without a streamed publish that waits for it
     #[error("Unexpected payload")]
     UnexpectedPayload,
     /// Another packet is sent while a streaming publish expects payload chunks

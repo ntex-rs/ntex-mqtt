@@ -17,11 +17,14 @@ pub struct Connect {
 
     /// Session Expiry Interval property, in seconds.
     ///
-    /// Zero means the session ends when the network connection is closed.
+    /// Zero means the session ends when the network connection is closed, `u32::MAX`
+    /// means it does not expire.
     pub session_expiry_interval_secs: u32,
     /// Authentication Method property, the name of the authentication method in use.
     pub auth_method: Option<ByteString>,
     /// Authentication Data property, its content is defined by the authentication method.
+    ///
+    /// It requires `auth_method`.
     pub auth_data: Option<Bytes>,
     /// Whether optional diagnostic properties are requested, including on successful acknowledgments.
     ///

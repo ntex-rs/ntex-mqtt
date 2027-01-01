@@ -25,7 +25,7 @@ pub struct Codec {
     max_in_size: Cell<u32>,
     /// Outbound total packet byte limit; zero means the protocol limit only.
     max_out_size: Cell<u32>,
-    /// Byte threshold for partial payload chunks; zero has special buffering behavior.
+    /// Byte threshold for partial payload chunks; zero emits bytes as soon as they arrive.
     min_chunk_size: Cell<u32>,
     /// Connection role, diagnostic preference, and negotiated server capabilities.
     flags: Cell<CodecFlags>,
@@ -129,6 +129,10 @@ impl Codec {
     /// (MQTT 5.0, 3.1.2.11.4, 3.2.2.3.6).
     /// A size of `0` leaves only the MQTT protocol size limit in effect.
     /// By default max size is set to `0`.
+    ///
+    /// In packets with a reason code, the reason string and user properties are dropped to
+    /// fit the limit. A packet that still does not fit fails with
+    /// [`EncodeError::OverMaxPacketSize`].
     pub fn set_max_outbound_size(&self, size: u32) {
         self.max_out_size.set(size);
     }

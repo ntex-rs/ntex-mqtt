@@ -72,9 +72,9 @@ pub(crate) fn check_will_topic(topic: &str) -> Result<(), SpecViolation> {
 /// Errors which can occur when parsing a topic filter
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum TopicFilterError {
-    /// Topic filter is malformed
+    /// Topic filter is malformed, or a level is not valid at its position
     InvalidTopic,
-    /// Topic filter level is malformed
+    /// Topic filter level is malformed, reported only when a string is parsed
     InvalidLevel,
 }
 
@@ -152,6 +152,8 @@ fn filter_start(levels: &[TopicFilterLevel]) -> usize {
 ///
 /// A Shared Subscription `$share/{ShareName}/{filter}` is parsed with the `$share`
 /// and `ShareName` levels, the levels of the filter follow them (MQTT 5.0, 4.8.2)
+///
+/// Null characters and the length limit of 65,535 bytes are not checked.
 #[derive(Debug, Clone, Hash, Eq, PartialEq, serde::Serialize)]
 pub struct TopicFilter(Vec<TopicFilterLevel>);
 
@@ -210,6 +212,9 @@ impl TopicFilter {
     }
 
     /// Check whether this filter covers the topics matched by another filter.
+    ///
+    /// The filters are compared level by level, `+/#` does not cover `#` although
+    /// it matches the same topics.
     ///
     /// Shared Subscriptions are matched by the filter after the `$share/{ShareName}/` prefix
     pub fn matches_filter(&self, topic: &TopicFilter) -> bool {
