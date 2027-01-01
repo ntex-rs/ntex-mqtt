@@ -1991,6 +1991,75 @@ async fn test_default_max_size() -> std::io::Result<()> {
     Ok(())
 }
 
+/// STATEMENT: The inbound size limit of a client does not limit the packets it sends.
+///
+/// HOW:
+/// - Start a server with a 512 KiB limit that accepts only a fully read 300 KiB payload.
+/// - Send that payload from a client with the default 256 KiB limit and assert it is acknowledged.
+#[ntex::test]
+async fn test_client_publish_over_inbound_limit() -> std::io::Result<()> {
+    let srv = server::TestServerBuilder::new(async move |_| {
+        MqttServer::new(async |p: Publish| match p.read_all().await {
+            Ok(pl) if pl.len() == 300 * 1024 => Ok(()),
+            _ => Err(TestError),
+        })
+        .build(connect)
+    })
+    .config(SharedCfg::new("MQTT").add(MqttServiceConfig::new().set_max_size(512 * 1024)))
+    .start();
+
+    let client = connect_client(srv.addr()).await;
+    let sink = client.sink();
+    ntex::rt::spawn(client.start_default());
+
+    let res = sink
+        .publish("test")
+        .send_at_least_once(Bytes::from(vec![b'*'; 300 * 1024]))
+        .await;
+    assert_eq!(res, Ok(()));
+
+    Ok(())
+}
+
+/// STATEMENT: `ConnectAck::max_packet_size` does not limit the packets sent by the server.
+///
+/// HOW:
+/// - Accept the connection with a 64-byte limit and answer a small publish with a 128-byte payload.
+/// - Assert the client receives the 128-byte publish.
+#[ntex::test]
+async fn test_server_publish_over_inbound_limit() -> std::io::Result<()> {
+    let srv = server::test_server(async |_| {
+        MqttServer::new(async |ses: &Session<St>| {
+            let sink = ses.sink().clone();
+            Ok::<_, Infallible>(fn_service(async move |_: Publish| {
+                sink.publish("large")
+                    .send_at_most_once(Bytes::from(vec![b'*'; 128]))
+                    .await
+                    .map_err(TestError::from)
+            }))
+        })
+        .build(async |msg: Connect| {
+            Ok::<_, ()>(
+                msg.ack(St, false)
+                    .max_packet_size(NonZeroU32::new(64).unwrap()),
+            )
+        })
+    });
+
+    let (io, codec) = handshake(&srv).await;
+    io.send(Encoded::Publish(pkt_publish(), None), &codec)
+        .await
+        .unwrap();
+
+    let result = io.recv(&codec).await;
+    assert!(
+        matches!(&result, Ok(Some(Decoded::Publish(pkt, ..))) if pkt.payload_size == 128),
+        "{result:?}"
+    );
+
+    Ok(())
+}
+
 /// Builds a TLS acceptor from the test key and certificate, panicking if either cannot be loaded.
 fn ssl_acceptor() -> openssl::ssl::SslAcceptor {
     use openssl::ssl::{SslAcceptor, SslFiletype, SslMethod};

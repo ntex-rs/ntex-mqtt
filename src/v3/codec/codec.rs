@@ -16,8 +16,10 @@ use super::{Decoded, Encoded, Packet, decode, encode};
 pub struct Codec {
     /// Current inbound framing phase, retained between decode calls.
     state: Cell<DecodeState>,
-    /// Remaining-length limit in bytes; zero disables the configured limit.
-    max_size: Cell<u32>,
+    /// Inbound remaining-length limit in bytes; zero means the protocol limit only.
+    max_in_size: Cell<u32>,
+    /// Outbound remaining-length limit in bytes; zero means the protocol limit only.
+    max_out_size: Cell<u32>,
     /// Minimum buffered payload bytes before yielding a nonfinal continuation chunk.
     min_chunk_size: Cell<u32>,
     /// Outstanding outgoing payload bytes; cleared when the announced payload is complete.
@@ -44,7 +46,8 @@ impl Codec {
     pub fn new() -> Self {
         Codec {
             state: Cell::new(DecodeState::FrameHeader),
-            max_size: Cell::new(0),
+            max_in_size: Cell::new(0),
+            max_out_size: Cell::new(0),
             min_chunk_size: Cell::new(0),
             encoding_payload: Cell::new(None),
             tickets: Tickets::default(),
@@ -59,16 +62,22 @@ impl Codec {
         codec
     }
 
-    /// Set the remaining-length limit in bytes for inbound packets and outgoing publications.
+    /// Set the remaining-length limit in bytes for inbound packets.
     ///
     /// The fixed header is excluded. Zero disables the configured limit and is the default.
-    /// Inbound packets over the limit fail with `DecodeError::MaxSizeExceeded`;
-    /// outgoing PUBLISH packets over it fail with `EncodeError::OverMaxPacketSize`.
-    /// Other outgoing control packets are not subject to this configured limit.
-    /// All outgoing packets remain subject to the MQTT remaining-length ceiling
-    /// of 268,435,455 bytes.
+    /// Packets over the limit fail with `DecodeError::MaxSizeExceeded`.
+    /// Outgoing packets are limited by [`set_max_outbound_size`](Self::set_max_outbound_size).
     pub fn set_max_size(&self, size: u32) {
-        self.max_size.set(size);
+        self.max_in_size.set(size);
+    }
+
+    /// Set the remaining-length limit in bytes for outgoing packets.
+    ///
+    /// The fixed header is excluded. Packets over the limit fail with
+    /// `EncodeError::OverMaxPacketSize`. With the default of zero only the MQTT
+    /// remaining-length ceiling of 268,435,455 bytes applies.
+    pub fn set_max_outbound_size(&self, size: u32) {
+        self.max_out_size.set(size);
     }
 
     /// Set the buffered-byte threshold for incoming payload chunks.
@@ -93,11 +102,23 @@ impl Codec {
         self.encoding_payload.get().is_some()
     }
 
+    /// Max remaining length of an outbound packet.
+    fn max_out_size(&self) -> u32 {
+        match self.max_out_size.get() {
+            0 => MAX_PACKET_SIZE,
+            size => size.min(MAX_PACKET_SIZE),
+        }
+    }
+
     /// Encodes a packet, an incomplete publish payload is not checked.
-    pub(crate) fn encode_packet(pkt: &Packet, dst: &mut BytePages) -> Result<(), EncodeError> {
+    pub(crate) fn encode_packet(
+        &self,
+        pkt: &Packet,
+        dst: &mut BytePages,
+    ) -> Result<(), EncodeError> {
         encode::validate(pkt)?;
         let content_size = encode::get_encoded_size(pkt);
-        if content_size > MAX_PACKET_SIZE as usize {
+        if content_size > self.max_out_size() as usize {
             return Err(EncodeError::OverMaxPacketSize);
         }
         encode::encode(pkt, dst, content_size as u32) // safe: content_size <= MAX_PACKET_SIZE
@@ -127,7 +148,7 @@ impl Decoder for Codec {
                     match decode_variable_length(&src_slice[1..])? {
                         Some((remaining_length, consumed)) => {
                             // check max message size
-                            let max_size = self.max_size.get();
+                            let max_size = self.max_in_size.get();
                             if max_size != 0 && max_size < remaining_length {
                                 return Err(DecodeError::MaxSizeExceeded {
                                     size: remaining_length,
@@ -253,7 +274,7 @@ impl Encoder for Codec {
             return Err(EncodeError::ExpectPayload);
         }
         match item {
-            Encoded::Packet(pkt) => Self::encode_packet(&pkt, dst),
+            Encoded::Packet(pkt) => self.encode_packet(&pkt, dst),
             Encoded::Publish(pkt, buf) => {
                 encode::validate_publish(&pkt)?;
                 if buf
@@ -263,12 +284,8 @@ impl Encoder for Codec {
                     return Err(EncodeError::OverPublishSize);
                 }
 
-                let max_size = match self.max_size.get() {
-                    0 => MAX_PACKET_SIZE,
-                    size => size.min(MAX_PACKET_SIZE),
-                };
                 let content_size = encode::get_encoded_publish_size(&pkt);
-                if content_size > max_size as usize {
+                if content_size > self.max_out_size() as usize {
                     return Err(EncodeError::OverMaxPacketSize);
                 }
 
@@ -348,6 +365,56 @@ mod tests {
                 max_size: 5
             })
         );
+    }
+
+    /// STATEMENT: Inbound and outbound size limits are independent, and the outbound limit covers every packet.
+    ///
+    /// HOW:
+    /// - Encode a publication and a subscription of eight body bytes with a one-byte inbound limit and an eight-byte outbound limit.
+    /// - Lower the outbound limit to seven bytes, and assert both fail with `EncodeError::OverMaxPacketSize` and write nothing.
+    /// - Remove the inbound limit and decode the publication, the outbound limit does not apply to it.
+    #[test]
+    fn test_max_outbound_size() {
+        let publish = || {
+            let pkt = Publish {
+                dup: false,
+                retain: false,
+                qos: QoS::AtMostOnce,
+                topic: ByteString::from_static("/test"),
+                packet_id: None,
+                payload_size: 1,
+            };
+            Encoded::Publish(pkt, Some(Bytes::from_static(b"a")))
+        };
+        let subscribe = || {
+            Encoded::Packet(Packet::Subscribe {
+                packet_id: NonZeroU16::new(1).unwrap(),
+                topic_filters: vec![(ByteString::from_static("abc"), QoS::AtMostOnce)],
+            })
+        };
+
+        let codec = Codec::new();
+        codec.set_max_size(1);
+        codec.set_max_outbound_size(8);
+        assert_encoded(&codec, publish());
+        assert_encoded(&codec, subscribe());
+
+        codec.set_max_outbound_size(7);
+        for item in [publish(), subscribe()] {
+            let mut buf = BytePages::default();
+            assert_eq!(
+                codec.encode(item, &mut buf),
+                Err(EncodeError::OverMaxPacketSize)
+            );
+            assert!(buf.freeze().is_empty());
+        }
+
+        codec.set_max_size(0);
+        let mut buf = BytesMut::from(&b"\x30\x08\x00\x05/testa"[..]);
+        assert!(matches!(
+            codec.decode(&mut buf),
+            Ok(Some(Decoded::Publish(..)))
+        ));
     }
 
     /// STATEMENT: Large PUBLISH headers survive an encode/decode round trip.
@@ -593,7 +660,7 @@ mod tests {
 
         // remaining length is limited by the protocol, regardless of max size
         for max_size in [0, u32::MAX] {
-            codec.set_max_size(max_size);
+            codec.set_max_outbound_size(max_size);
             for payload_size in [MAX_PACKET_SIZE - 6, u32::MAX] {
                 let pkt = Publish {
                     payload_size,
@@ -616,7 +683,7 @@ mod tests {
 
         // 4097 * (2 + 65535 + 1) bytes, the filter is shared
         let codec = Codec::new();
-        codec.set_max_size(u32::MAX);
+        codec.set_max_outbound_size(u32::MAX);
         let filter = ByteString::from("a".repeat(65_535));
         let pkt = Packet::Subscribe {
             packet_id: NonZeroU16::new(1).unwrap(),
@@ -999,14 +1066,15 @@ mod tests {
     ///
     /// HOW:
     /// - Configure a one-byte maximum and a three-byte minimum chunk size.
-    /// - Construct the codec and compare its stored limits with those values.
+    /// - Construct the codec, compare its stored limits with those values, and check the outbound size is not limited.
     #[test]
     fn test_from_config() {
         let cfg = MqttServiceConfig::new()
             .set_max_size(1)
             .set_min_chunk_size(3);
         let codec = Codec::from_config(&cfg);
-        assert_eq!(codec.max_size.get(), 1);
+        assert_eq!(codec.max_in_size.get(), 1);
+        assert_eq!(codec.max_out_size.get(), 0);
         assert_eq!(codec.min_chunk_size.get(), 3);
     }
 

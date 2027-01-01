@@ -2253,7 +2253,7 @@ mod tests {
                 .send_at_least_once_no_block(Bytes::new()),
             Err(SendPacketError::Encode(EncodeError::MalformedPacket))
         );
-        shared.codec.set_max_size(3);
+        shared.codec.set_max_outbound_size(3);
         assert_eq!(
             sink.publish("a")
                 .packet_id(7)
@@ -2261,7 +2261,7 @@ mod tests {
             Err(SendPacketError::Encode(EncodeError::OverMaxPacketSize))
         );
         assert_eq!(sink.credit(), 4);
-        shared.codec.set_max_size(0);
+        shared.codec.set_max_outbound_size(0);
         sink.publish("a")
             .packet_id(7)
             .send_at_least_once_no_block(Bytes::new())

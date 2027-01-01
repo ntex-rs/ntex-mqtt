@@ -797,7 +797,7 @@ impl Encoder for MqttShared {
                     .deferred
                     .take()
                     .unwrap_or_else(|| BytePages::new(self.io.cfg().write_size()));
-                let res = codec::Codec::encode_packet(&pkt, &mut buf);
+                let res = self.codec.encode_packet(&pkt, &mut buf);
                 if buf.len() >= self.io.cfg().write_backpressure() {
                     self.deferred_full.set(true);
                 }

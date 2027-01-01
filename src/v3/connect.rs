@@ -239,10 +239,9 @@ impl<St> ConnectAck<St> {
     }
 
     #[must_use]
-    /// Override the codec’s remaining-length limit in bytes after CONNECT is accepted.
+    /// Override the remaining-length limit in bytes for inbound packets after CONNECT is accepted.
     ///
-    /// The fixed header is excluded. The same limit also applies to outgoing PUBLISH
-    /// packets, but not other outgoing control packets.
+    /// The fixed header is excluded. The limit does not apply to outgoing packets.
     pub fn max_packet_size(mut self, val: NonZeroU32) -> Self {
         self.max_packet_size = Some(val);
         self

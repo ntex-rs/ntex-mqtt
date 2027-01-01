@@ -125,6 +125,11 @@
   request, or if the number of return codes in `SUBACK` differs from the number of topic
   filters. Previously these were accepted [MQTT-3.2.2-1, MQTT-3.8.4-6]
 
+* v3: `MqttServiceConfig::set_max_size()`, `ConnectAck::max_packet_size()` and
+  `Codec::set_max_size()` limit only inbound packets. They also limited outgoing publishes,
+  so sending more than 256 KB failed by default. Adds `Codec::set_max_outbound_size()` for
+  code that uses the codec directly
+
 ## [10.0.2] - 2026-11-17
 
 * Decode input received together with a keep-alive or frame-read timer expiry before
