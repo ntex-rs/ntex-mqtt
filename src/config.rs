@@ -229,7 +229,8 @@ impl MqttServiceConfig {
     #[must_use]
     /// Set the maximum inbound packet size in bytes.
     ///
-    /// Larger packets close the connection with a `MaxSizeExceeded` decode error.
+    /// Larger packets close the connection with a `MaxSizeExceeded` decode error,
+    /// the limit does not apply to outgoing packets.
     /// Applies to MQTT v3 servers and clients and MQTT v5 servers, a v5 server advertises
     /// it as Maximum Packet Size in CONNACK. Non-PUBLISH packets are buffered whole, and
     /// decoding expands them in memory (up to ~10x for SUBSCRIBE topic filters or user
