@@ -32,6 +32,9 @@ pub(super) enum Timer {
     Stopped,
     /// Deadline for receiving the next complete control packet while idle or partially reading.
     KeepAlive,
+    /// The keep-alive timer stays armed while a complete packet is dispatched, so the
+    /// next wait does not register it again. Its expiry does not apply.
+    Suspended,
     /// Rate-check period for an incomplete frame, subject to its cumulative time budget.
     FrameRead,
     /// Write timeout, from enabling write backpressure until it is disabled.

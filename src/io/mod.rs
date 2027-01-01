@@ -1094,6 +1094,9 @@ where
 
     /// Arms the dispatcher timer for a read-side purpose, an armed timer
     /// with the same purpose keeps running.
+    ///
+    /// The keep-alive timer is suspended instead of stopped, re-arming it is
+    /// cheaper than registering it again.
     fn set_timer(&mut self, timer: Timer) {
         if self.timers.active == timer {
             return;
@@ -1116,6 +1119,9 @@ where
                 );
                 self.io.start_timer(params.timeout);
                 Timer::FrameRead
+            }
+            Timer::Stopped if matches!(self.timers.active, Timer::KeepAlive | Timer::Suspended) => {
+                Timer::Suspended
             }
             _ => {
                 self.io.stop_timer();
@@ -1205,7 +1211,7 @@ where
                 log::trace!("{}: Keep-alive error, stopping dispatcher", self.io.tag());
                 Err(MqttProtocolError::KeepAliveTimeout)
             }
-            Timer::Stopped => Ok(()),
+            Timer::Stopped | Timer::Suspended => Ok(()),
         }
     }
 }
@@ -1216,13 +1222,13 @@ where
 mod tests {
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use std::sync::{Arc, Mutex};
-    use std::{cell::Cell, io};
+    use std::{cell::Cell, io, time::Duration};
 
     use ntex_bytes::{BytePages, Bytes, BytesMut};
     use ntex_io::{self as nio, IoConfig, testing::IoTest as Io};
     use ntex_service::{Ctx, IntoService, Service, cfg::SharedCfg, fn_service};
     use ntex_util::channel::{condition::Condition, oneshot};
-    use ntex_util::time::{Millis, sleep, timeout};
+    use ntex_util::time::{Millis, now, sleep, timeout};
     use rand::RngExt;
 
     use super::*;
@@ -2365,6 +2371,30 @@ mod tests {
         client.write(data);
         state.stop_timer();
         state.notify_timeout();
+    }
+
+    /// STATEMENT: Every complete frame restarts the keep-alive deadline, and a connection that
+    /// goes idle after frames still expires.
+    ///
+    /// HOW:
+    /// - Configure a one-second keep-alive and send eight complete frames 300 milliseconds apart.
+    /// - Verify the connection outlives the first deadline, then stop sending and verify it stops
+    ///   with a single `KeepAliveTimeout`.
+    #[ntex::test]
+    async fn test_keepalive_expiry_after_frames() {
+        let (client, state, errs) =
+            chunk_dispatcher(IoConfig::new().set_keepalive_timeout(Seconds(1)));
+
+        for _ in 0..8 {
+            client.write("c");
+            sleep(Millis(300)).await;
+        }
+        assert!(state.is_active());
+        assert!(errs.borrow().is_empty());
+
+        sleep(Millis(1000)).await;
+        assert!(wait_until(|| !state.is_active()).await);
+        assert_eq!(&errs.borrow()[..], &[MqttProtocolError::KeepAliveTimeout]);
     }
 
     /// STATEMENT: A part of a streamed packet received together with the keep-alive expiry is
@@ -5158,6 +5188,99 @@ mod tests {
         assert_eq!(inner.timers.active, Timer::Stopped);
         assert_eq!(inner.handle_timeout(), Ok(()));
         assert_eq!(inner.handle_timeout(), Ok(()));
+    }
+
+    /// STATEMENT: Complete frames keep the keep-alive timer registered, and the next wait moves
+    /// its deadline.
+    ///
+    /// HOW:
+    /// - Arm the keep-alive timer, then report two complete frames and verify the transport timer
+    ///   is the same and its expiry is ignored.
+    /// - Report a decode attempt without input and verify the deadline is a full timeout away.
+    /// - Report a complete and a partial frame and verify the frame-read timer replaces it.
+    /// - Report a complete frame, arm keep-alive again and verify `stop_timer()` removes the
+    ///   timer, also when it is suspended.
+    #[ntex::test]
+    async fn test_keepalive_timer_is_suspended() {
+        let (_client, mut dispatcher) = idle_dispatcher(
+            IoConfig::new()
+                .set_keepalive_timeout(Seconds(30))
+                .set_frame_read_rate(Seconds(5), Seconds::ZERO, 2),
+        );
+        let inner = &mut dispatcher.inner;
+        let input = |item: bool, remains| Decoded {
+            item: item.then(|| Bytes::from_static(b"a")),
+            remains,
+            consumed: usize::from(item),
+        };
+
+        inner.update_timer(&input(false, 0));
+        let hnd = inner.io.timer_handle();
+        assert!(hnd.is_set());
+        for _ in 0..2 {
+            inner.update_timer(&input(true, 0));
+            assert_eq!(inner.timers.active, Timer::Suspended);
+            assert_eq!(inner.io.timer_handle(), hnd);
+            assert_eq!(inner.handle_timeout(), Ok(()));
+        }
+
+        sleep(Millis(1100)).await;
+        let start = now();
+        inner.update_timer(&input(false, 0));
+        assert_eq!(inner.timers.active, Timer::KeepAlive);
+        assert!(inner.io.timer_handle().instant() >= start + Duration::from_secs(30));
+
+        inner.update_timer(&input(true, 1));
+        inner.update_timer(&input(false, 1));
+        assert_eq!(inner.timers.active, Timer::FrameRead);
+        assert!(inner.io.timer_handle().instant() < start + Duration::from_secs(10));
+
+        inner.update_timer(&input(true, 0));
+        assert_eq!(inner.timers.active, Timer::Stopped);
+        assert!(!inner.io.timer_handle().is_set());
+
+        inner.update_timer(&input(false, 0));
+        inner.update_timer(&input(true, 0));
+        assert_eq!(inner.timers.active, Timer::Suspended);
+        inner.stop_timer();
+        assert_eq!(inner.timers.active, Timer::Stopped);
+        assert!(!inner.io.timer_handle().is_set());
+    }
+
+    /// STATEMENT: A complete frame received with the keep-alive expiry starts a new deadline.
+    ///
+    /// HOW:
+    /// - Arm a one-second keep-alive timer and let it expire without polling the dispatcher.
+    /// - Report a complete frame and a decode attempt without input, and verify the expiry is
+    ///   cleared and the deadline is a full timeout away.
+    #[ntex::test]
+    async fn test_suspended_keepalive_restarts_after_expiry() {
+        let (_client, mut dispatcher) =
+            idle_dispatcher(IoConfig::new().set_keepalive_timeout(Seconds(1)));
+        let inner = &mut dispatcher.inner;
+        inner.update_timer(&Decoded {
+            item: None,
+            remains: 0,
+            consumed: 0,
+        });
+        sleep(Millis(1000)).await;
+        assert!(wait_until(|| inner.io.is_timer_expired()).await);
+
+        let start = now();
+        inner.update_timer(&Decoded {
+            item: Some(Bytes::from_static(b"a")),
+            remains: 0,
+            consumed: 1,
+        });
+        assert_eq!(inner.handle_timeout(), Ok(()));
+        inner.update_timer(&Decoded {
+            item: None,
+            remains: 0,
+            consumed: 0,
+        });
+        assert_eq!(inner.timers.active, Timer::KeepAlive);
+        assert!(!inner.io.is_timer_expired());
+        assert!(inner.io.timer_handle().instant() >= start + Duration::from_secs(1));
     }
 
     /// STATEMENT: An elapsed write timer is harmless after output backpressure has already cleared.
