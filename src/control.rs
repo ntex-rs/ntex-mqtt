@@ -14,8 +14,10 @@ pub enum Control<E> {
     WrBackpressure(WrBackpressure),
     /// The dispatcher is stopping and reports the terminal reason.
     ///
-    /// The control service will receive this message only once.
-    /// After receiving this message dispatcher stops.
+    /// The control service receives this message at most once, the dispatcher
+    /// stops after it is handled. It is not delivered if the control service fails
+    /// before, in the `WrBackpressure` handler or in its readiness check, or if the
+    /// service does not become ready within the io shutdown timeout.
     ///
     /// The message waits for a `WrBackpressure` message that is still being
     /// handled. The handler is cancelled if it does not complete within the io

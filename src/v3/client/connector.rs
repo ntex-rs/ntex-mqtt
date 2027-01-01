@@ -84,7 +84,7 @@ where
         ctx.shutdown(&self.connector).await;
     }
 
-    /// Open the transport and await `CONNACK` within the configured handshake timeout.
+    /// Open the transport and await `CONNACK`, the configured handshake timeout covers both.
     async fn call(
         &self,
         req: Connect<A>,

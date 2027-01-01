@@ -183,6 +183,7 @@ fn ack_packet(
     })
 }
 
+/// Unit tests for client protocol-message acknowledgements.
 #[cfg(test)]
 mod tests {
     use super::*;

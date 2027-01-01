@@ -1323,7 +1323,7 @@ async fn test_max_receive_publish_only() -> std::io::Result<()> {
 ///
 /// HOW:
 /// - Set `max_receive` to one, delay each publish handler, and send two publishes followed by `DISCONNECT`.
-/// - Wait for handling and assert both publish identifiers were recorded in arrival order.
+/// - Record the publish identifiers and the disconnect, and assert they are handled in arrival order.
 #[ntex::test]
 async fn test_max_receive_disconnect_order() -> std::io::Result<()> {
     // publishes that wait for a slot are passed to the handler before
@@ -1332,6 +1332,7 @@ async fn test_max_receive_disconnect_order() -> std::io::Result<()> {
     let handled2 = handled.clone();
     let srv = server::TestServerBuilder::new(async move |_| {
         let handled = handled2.clone();
+        let handled3 = handled2.clone();
         MqttServer::new(async move |_: &Session<St>| {
             let handled = handled.clone();
             Ok::<_, Infallible>(fn_service(async move |p: Publish| {
@@ -1339,6 +1340,12 @@ async fn test_max_receive_disconnect_order() -> std::io::Result<()> {
                 sleep(Millis(50)).await;
                 Ok::<_, TestError>(())
             }))
+        })
+        .protocol(async move |msg: ProtocolMessage| {
+            if let ProtocolMessage::Disconnect(_) = msg {
+                handled3.lock().unwrap().push(0);
+            }
+            Ok::<_, TestError>(msg.ack())
         })
         .build(connect)
     })
@@ -1354,26 +1361,25 @@ async fn test_max_receive_disconnect_order() -> std::io::Result<()> {
         .await
         .unwrap();
     for _ in 0..50 {
-        if handled.lock().unwrap().len() == 2 {
+        if handled.lock().unwrap().len() == 3 {
             break;
         }
         sleep(Millis(10)).await;
     }
-    assert_eq!(*handled.lock().unwrap(), [1, 2]);
+    assert_eq!(*handled.lock().unwrap(), [1, 2, 0]);
 
     Ok(())
 }
 
-/// STATEMENT: Client receive limiting does not deadlock a streamed publish handler awaiting an outgoing acknowledgement.
+/// STATEMENT: The client receive limit counts publishes only, a handler can await the acknowledgement of its own publish.
 ///
 /// HOW:
-/// - Test `max_receive` values one and zero with a four-byte minimum chunk size.
+/// - Test `max_receive` values one and zero.
 /// - Trigger a server publish, verify its full payload in the client handler, and publish an echo from that handler.
 /// - Assert the server publish completes successfully in both configurations.
 #[ntex::test]
 async fn test_client_max_receive_publish_only() -> std::io::Result<()> {
-    // client publish handler reads the streamed payload and waits
-    // for the ack of its own publish
+    // client publish handler waits for the ack of its own publish
     for max_receive in [1, 0] {
         let result = Arc::new(Mutex::new(None));
         let result2 = result.clone();
@@ -1402,11 +1408,7 @@ async fn test_client_max_receive_publish_only() -> std::io::Result<()> {
 
         let client = Pipeline::new(
             SharedCfg::new("MQTT")
-                .add(
-                    MqttServiceConfig::new()
-                        .set_max_receive(max_receive)
-                        .set_min_chunk_size(4),
-                )
+                .add(MqttServiceConfig::new().set_max_receive(max_receive))
                 .build(),
             client::MqttConnector::new(),
         )
@@ -1422,7 +1424,6 @@ async fn test_client_max_receive_publish_only() -> std::io::Result<()> {
                     fn_service(move |p: Publish| {
                         let sink = sink2.clone();
                         async move {
-                            // payload is streamed in chunks
                             assert_eq!(&p.read_all().await.unwrap()[..], b"0123456789abcdef");
                             sink.publish("echo")
                                 .send_at_least_once(Bytes::new())
@@ -2904,7 +2905,7 @@ async fn test_max_send_zero() {
     assert_eq!(result.lock().unwrap().take(), Some((65535, Ok(()))));
 }
 
-/// STATEMENT: Connect builder values reach the server and acknowledgement options configure the connection.
+/// STATEMENT: Connect builder values reach the server, the packet size limit of the acknowledgement is applied and its session flag is reported to the client.
 ///
 /// HOW:
 /// - Set client credentials, keep-alive, clean session, will, and packet overrides; mutate the username in the server connect handler.

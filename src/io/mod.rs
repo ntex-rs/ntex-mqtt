@@ -25,10 +25,11 @@ const QUEUE_SHRINK_CAP: usize = 16;
 pub(crate) const STREAM_TAG: usize = 0x6d71_7475;
 
 bitflags::bitflags! {
-    /// Readiness-failure and last-delivered write-backpressure state.
+    /// Readiness-failure, last-delivered write-backpressure, and stop-progress state.
     #[derive(Copy, Clone, Debug, PartialEq, Eq)]
     struct Flags: u8 {
-        /// Service readiness failed, it is not polled during stop
+        /// The service returned a readiness error and is not polled during stop. A
+        /// protocol error sets it only if it is returned again during stop
         const READY_ERR  = 0b0000_0001;
         /// Write backpressure state of the last `Control::wr` message
         const WR_ENABLED = 0b0000_0010;
@@ -190,7 +191,8 @@ where
     timers: Timers,
     /// Idle or incomplete-packet deadline in seconds; zero disables keep-alive.
     keepalive_timeout: Seconds,
-    /// Readiness-failure latch and last backpressure state delivered to control.
+    /// Readiness-failure latch, last backpressure state delivered to control, and
+    /// progress of the stop.
     flags: Flags,
     /// Pending `Control::wr` call, messages are delivered one at a time
     wr_call: Option<ControlCall<Codec, E, Err>>,
@@ -200,8 +202,9 @@ where
     held: Option<Held<Request<Codec>>>,
     /// Time the paused service has to become ready, the peer closed its sending side
     read_closed: Option<Sleep>,
-    /// Cancels spawned calls, it is notified after the service shutdown. Calls
-    /// are cancelled as well if the dispatcher is dropped
+    /// Cancels spawned calls, it is notified after the service shutdown, or earlier if
+    /// the last packet waits longer than the io shutdown timeout. Calls are cancelled
+    /// as well if the dispatcher is dropped
     stopping: Condition,
 }
 
@@ -252,7 +255,7 @@ enum IoDispatcherState<Codec: FrameState + 'static, E: 'static, Err: 'static> {
     Stop(ControlCall<Codec, E, Err>),
     /// Shut down the request service, retaining the eventual dispatcher result.
     Shutdown(Option<Result<(), Err>>),
-    /// Cancel pending calls and await transport shutdown before returning the result.
+    /// Pending calls are cancelled, await transport shutdown before returning the result.
     ShutdownIo(Option<Result<(), Err>>),
 }
 
@@ -2935,7 +2938,7 @@ mod tests {
         client.write("4");
         sleep(Millis(2000)).await;
 
-        // write side must be closed, dispatcher should fail with keep-alive
+        // write side must be closed, dispatcher should fail with the frame read timeout
         assert!(!state.is_active());
         assert!(client.is_closed());
         assert_eq!(&data.lock().unwrap().borrow()[..], &[0, 1]);
@@ -2947,7 +2950,7 @@ mod tests {
     /// - Disable keep-alive, use a two-byte decoder, send only one byte, and close the peer.
     /// - Wait briefly and verify the service lifetime probe was dropped.
     #[ntex::test]
-    async fn cancel_on_stop() {
+    async fn stop_with_partial_frame_drops_service() {
         /// Marks a shared flag when dispatcher-owned service state is released.
         #[derive(Clone)]
         struct OnDrop(Arc<AtomicBool>);

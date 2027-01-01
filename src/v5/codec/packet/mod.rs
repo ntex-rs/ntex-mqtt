@@ -588,7 +588,7 @@ mod tests {
         assert_eq!(d.user_properties, vec![("a".into(), "b".into())]);
     }
 
-    /// STATEMENT: Protocol errors map to the disconnect reasons defined by the specification.
+    /// STATEMENT: Protocol errors map to the disconnect reasons defined by the specification, errors without one to `ImplementationSpecificError`.
     ///
     /// HOW:
     /// - Convert decode, encode, timeout, and specification-violation errors.

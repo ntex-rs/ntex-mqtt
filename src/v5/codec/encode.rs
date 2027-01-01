@@ -475,7 +475,7 @@ mod tests {
     ///
     /// HOW:
     /// - Encode a ping and verify its zero body size and two-byte output.
-    /// - Encode a publish with duplicate, retained, and quality-of-service-two flags and compare its first three bytes.
+    /// - Encode a publish with duplicate, retained, and quality-of-service-two flags, verify its body size and compare its first three bytes.
     #[test]
     fn test_encode_fixed_header() {
         let mut v = BytePages::default();
@@ -497,7 +497,7 @@ mod tests {
             properties: PublishProperties::default(),
         };
 
-        //assert_eq!(p.encoded_size(MAX_PACKET_SIZE), 265);
+        assert_eq!(p.encoded_size(MAX_PACKET_SIZE), 265);
         p.encode(&mut v, 265).unwrap();
         assert_eq!(&v.freeze()[..3], b"\x3d\x89\x02".as_ref());
     }

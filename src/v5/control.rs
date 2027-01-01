@@ -8,8 +8,8 @@ use crate::{error, types::QoS, v5::codec};
 ///
 /// The protocol-message service is called with these messages one at a time, up to
 /// 16 pending messages are buffered. Only [`Ping`](Self::Ping) does not wait, the
-/// service can be called with it while it handles another message. Other types of
-/// messages may be handled out of order.
+/// service can be called with it while it handles another message. Publishes are
+/// handled concurrently by the publish service.
 #[derive(Debug)]
 pub enum ProtocolMessage {
     /// `Auth` packet from a client
@@ -42,7 +42,7 @@ pub(crate) enum Pkt {
     None,
     /// Disconnect response suppressed if a disconnect has already been sent.
     Disconnect(codec::Disconnect),
-    /// Ordinary response returned to the ordered response queue.
+    /// Ordinary response, written once it is ready.
     Packet(codec::Packet),
 }
 
@@ -428,7 +428,8 @@ impl<'a> Subscription<'a> {
     #[inline]
     /// Sets this filter's successful `SUBACK` status to the granted `QoS`.
     ///
-    /// The application must install the subscription itself.
+    /// The application must install the subscription itself, and must not grant a `QoS`
+    /// higher than requested in [`options`](Self::options).
     pub fn confirm(&mut self, qos: QoS) {
         match qos {
             QoS::AtMostOnce => *self.status = codec::SubscribeAckReason::GrantedQos0,

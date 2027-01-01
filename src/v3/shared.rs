@@ -83,8 +83,6 @@ bitflags::bitflags! {
         const DISCONNECT      = 0b0010_0000; // Disconnect frame is sent
         /// Records that the application handler of the received DISCONNECT is called.
         const DISCONNECT_TAKEN = 0b0100_0000;
-        /// Marker for a dispatcher stop notification.
-        const STOPPED         = 0b1000_0000; // DispatchItem::Stop() is sent
     }
 }
 
@@ -105,8 +103,6 @@ pub struct MqttShared {
     inflight_idx: Cell<u16>,
     /// Connection role, keep-alive state, and shutdown/callback markers.
     flags: Cell<Flags>,
-    /// Encoding failure retained when an outgoing streaming payload is abandoned.
-    encode_error: Cell<Option<EncodeError>>,
     /// Open outgoing stream and its remaining payload bytes; `None` when no stream is open.
     streaming: Cell<Option<(u64, num::NonZeroU32)>>,
     /// Identifier for the next outgoing stream, wrapping.
@@ -170,7 +166,6 @@ impl MqttShared {
             }),
             send_queue: RefCell::default(),
             inflight_idx: Cell::new(0),
-            encode_error: Cell::new(None),
             streaming: Cell::new(None),
             next_stream: Cell::new(0),
             deferred: Cell::new(None),
@@ -215,7 +210,6 @@ impl MqttShared {
     /// Terminates a connection whose outgoing streaming payload was abandoned incomplete.
     pub(super) fn streaming_dropped(&self) {
         self.force_close();
-        self.encode_error.set(Some(EncodeError::PublishIncomplete));
     }
 
     /// Fails the incoming payload source with a cloned, converted dispatcher error.
@@ -319,8 +313,9 @@ impl MqttShared {
     /// Waits for publish write capacity, returning `false` if the connection closes.
     ///
     /// Write backpressure is the I/O-level flag, set as soon as the write
-    /// buffer reaches the high watermark. A streaming payload in progress goes
-    /// first, publishes cannot interleave with it.
+    /// buffer reaches the high watermark. Without it returns at once, even during a
+    /// streaming payload, and encoding the publish fails. With it also waits for
+    /// a streaming payload in progress.
     async fn wait_writable(&self) -> bool {
         loop {
             if !self.is_active() {
@@ -581,6 +576,7 @@ impl MqttShared {
         } else if let (Ack::Subscribe { status, .. }, AckType::Subscribe(filters)) = (&pkt, tp)
             && status.len() != filters as usize
         {
+            // [MQTT-3.8.4-5] in 3.1.1, the violation has the number of 5.0
             let err = SpecViolation::Suback_3_8_4_6;
             log::trace!("MQTT protocol error, {err}, packet id: {idx}");
             Err(MqttProtocolError::spec(err))
@@ -840,7 +836,7 @@ impl FrameState for MqttShared {
 
     #[inline]
     fn is_last(&self, item: &codec::Decoded) -> bool {
-        // no packets follow DISCONNECT [MQTT-3.14.4-1]
+        // no packets follow DISCONNECT [MQTT-3.14.4-2]
         matches!(item, codec::Decoded::Packet(codec::Packet::Disconnect, _))
     }
 
@@ -1104,7 +1100,7 @@ mod tests {
     ///
     /// HOW:
     /// - Create shared connection state with available credit and force-close its transport.
-    /// - Assert write and credit waits return false and payload writes return `Disconnected`.
+    /// - Assert the write wait returns false, the credit and payload-stream waits return `Disconnected`.
     #[ntex::test]
     async fn test_closed_transport_readiness() {
         let (_peer, server) = IoTest::create();

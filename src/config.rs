@@ -36,11 +36,12 @@ use crate::types::QoS;
 /// The dispatcher stops reading new packets while:
 ///
 /// * the response queue is full, see [`set_max_queue`],
-/// * the total size of in-flight publishes reaches [`set_max_receive_size`],
+/// * the total size of in-flight packets is above [`set_max_receive_size`], servers only,
 /// * the unread part of a streamed payload reaches [`set_max_payload_buffer_size`],
 /// * the responses waiting for an outgoing streamed publish to complete reach
 ///   `IoConfig::set_write_backpressure()`,
-/// * the publish or control service is not ready.
+/// * the publish or connection-control service is not ready,
+/// * the protocol service is not ready. A server first buffers up to 16 messages for it.
 ///
 /// Successful service readiness is cached across packets and calls. Custom
 /// publish, protocol-message, connection-control, and handshake services whose
@@ -52,9 +53,10 @@ use crate::types::QoS;
 ///
 /// Built-in in-flight limits and payload streams notify automatically, including
 /// cancellation, payload-buffer watermarks, and a dropped payload receiver.
-/// The in-flight count limit still queues publishes in `call()` rather than
-/// pausing acks and pings. A streaming publish bypasses the size limit until
-/// its handler completes, so its remaining payload can reach that handler.
+/// The in-flight count limit does not pause reading: v3 publishes above it wait
+/// in `call()` while acks and pings are processed, v5 closes the connection.
+/// A streaming publish bypasses the size limit until its last payload chunk is
+/// received or its handler completes, so its payload can reach that handler.
 ///
 /// Acks of outgoing publishes and the peer's PINGREQ are packets on the same
 /// connection, they are not read while reading is paused. A handler that awaits
@@ -94,13 +96,13 @@ use crate::types::QoS;
 /// [`v5::ConnectAck::keep_alive()`]: crate::v5::ConnectAck::keep_alive
 #[derive(Debug)]
 pub struct MqttServiceConfig {
-    /// Highest accepted incoming publish quality of service.
+    /// Highest publish quality of service a server accepts.
     pub(crate) max_qos: QoS,
     /// Maximum inbound packet size in bytes; zero removes the configured limit.
     pub(crate) max_size: u32,
     /// Maximum incoming in-flight publish count, with protocol-specific zero semantics.
     pub(crate) max_receive: u16,
-    /// Incoming in-flight byte budget; reaching it pauses new packet reads.
+    /// Incoming in-flight byte budget of a server; exceeding it pauses new packet reads.
     pub(crate) max_receive_size: usize,
     /// Maximum outstanding dispatcher responses; zero disables this limit.
     pub(crate) max_queue: usize,
@@ -118,9 +120,11 @@ pub struct MqttServiceConfig {
     pub(crate) check_subs_availability: bool,
     /// Server timeout in seconds for receiving the complete CONNECT packet.
     pub(crate) connect_timeout: Seconds,
-    /// Client CONNECT/CONNACK exchange timeout in seconds; zero disables it.
+    /// Client timeout in seconds for opening the transport and the CONNECT/CONNACK
+    /// exchange; zero disables it.
     pub(crate) handshake_timeout: Seconds,
-    /// Combined-server timeout in milliseconds for detecting the CONNECT protocol level.
+    /// Combined-server timeout in milliseconds for detecting the CONNECT protocol level;
+    /// zero disables it.
     pub(crate) protocol_version_timeout: Millis,
     /// Shared configuration context attached by the configuration registry.
     config: CfgContext,
@@ -173,7 +177,7 @@ impl MqttServiceConfig {
     /// does not transmit the protocol level in time, the connection is terminated with
     /// `MqttError::Connect(MqttConnectError::Timeout)` error.
     ///
-    /// By default, timeout is 5 seconds.
+    /// Use `Seconds::ZERO` to disable the timeout. By default, timeout is 5 seconds.
     pub fn protocol_version_timeout(mut self, timeout: Seconds) -> Self {
         self.protocol_version_timeout = timeout.into();
         self
@@ -196,11 +200,11 @@ impl MqttServiceConfig {
     }
 
     #[must_use]
-    /// Set the client timeout for the CONNECT/CONNACK exchange.
+    /// Set the client timeout for establishing a connection.
     ///
-    /// Used by the client connectors only. Handshake includes `connect` packet and
-    /// response `connect-ack`. If it does not complete in time, connect fails with
-    /// `MqttClientError::ConnectTimeout`. Server side uses
+    /// Used by the client connectors only. It covers opening the transport, the `Connect`
+    /// packet and the `ConnectAck` response. If they do not complete in time, connect fails
+    /// with `MqttClientError::ConnectTimeout`. Server side uses
     /// [`set_connect_timeout`](Self::set_connect_timeout) instead.
     ///
     /// By default handshake timeout is disabled.
@@ -210,12 +214,15 @@ impl MqttServiceConfig {
     }
 
     #[must_use]
-    /// Set the highest accepted incoming publish `QoS`.
+    /// Set the highest publish `QoS` a server accepts.
     ///
-    /// If peer sends publish with higher qos, the connection is terminated with
+    /// If a client sends publish with higher qos, the connection is terminated with
     /// `MqttProtocolError::ProtocolViolation` error (`SpecViolation::Connack_3_2_2_11`).
     /// The v5 server also rejects connections with a higher will qos
-    /// (`SpecViolation::Will_3_2_2_12`).
+    /// (`SpecViolation::Will_3_2_2_12`), its handshake service can change the limit
+    /// of a connection with [`ConnectAck::with()`](crate::v5::ConnectAck::with).
+    ///
+    /// Clients do not use this limit.
     ///
     /// By default max qos is set to `AtLeastOnce`.
     pub fn set_max_qos(mut self, qos: QoS) -> Self {
@@ -229,7 +236,9 @@ impl MqttServiceConfig {
     /// Larger packets close the connection with a `MaxSizeExceeded` decode error,
     /// the limit does not apply to outgoing packets.
     /// Applies to MQTT v3 servers and clients and MQTT v5 servers, a v5 server advertises
-    /// it as Maximum Packet Size in CONNACK. Non-PUBLISH packets are buffered whole, and
+    /// it as Maximum Packet Size in CONNACK. A v5 client uses the Maximum Packet Size of
+    /// its CONNECT. MQTT v3 compares the remaining length, without the fixed header, MQTT v5
+    /// compares the whole packet. Non-PUBLISH packets are buffered whole, and
     /// decoding expands them in memory (up to ~10x for SUBSCRIBE topic filters or user
     /// properties), keep the limit bounded for untrusted peers.
     ///
@@ -248,21 +257,30 @@ impl MqttServiceConfig {
     ///
     /// For MQTT v3, publish packets over the limit wait for a slot in the order
     /// of arrival, other packets such as acks and pings are still processed.
-    /// `0` disables the limit. For MQTT v5, `0` means the protocol
-    /// default of 65535 packets.
+    /// `0` disables the limit.
+    ///
+    /// A v5 server advertises the limit as Receive Maximum in CONNACK, it counts
+    /// `QoS 1` and `QoS 2` packets only. A client that exceeds it is disconnected
+    /// (`SpecViolation::Pub_3_3_4_7`). `0` means the protocol default of 65535 packets.
+    /// A v5 client ignores this value and uses the Receive Maximum of its CONNECT,
+    /// see [`Connect::max_receive()`](crate::v5::client::Connect::max_receive).
     pub fn set_max_receive(mut self, val: u16) -> Self {
         self.max_receive = val;
         self
     }
 
     #[must_use]
-    /// Set the incoming in-flight publish size limit in bytes.
+    /// Set the total size limit in bytes of incoming packets in flight.
     ///
-    /// The dispatcher stops reading new packets while the limit is reached,
+    /// Counts all packets a server is handling, not only publishes. The payload chunks
+    /// of a streamed publish are not counted separately, its full size is. Clients
+    /// do not use this limit.
+    ///
+    /// The dispatcher stops reading new packets while the total is above the limit,
     /// handlers that await acks from the same peer can stall the connection,
     /// see [read pause](MqttServiceConfig#read-pause).
     ///
-    /// By default total in-flight size is set to 65535 bytes
+    /// `0` disables the limit. By default the limit is set to 65535 bytes.
     pub fn set_max_receive_size(mut self, val: usize) -> Self {
         self.max_receive_size = val;
         self
@@ -400,7 +418,7 @@ impl MqttServiceConfig {
     /// If enabled, `Subscribe` packet with a shared or wildcard topic filter closes
     /// the connection with a protocol error when the `ConnectAck` reported such
     /// subscriptions as not available (MQTT 5.0, 3.2.2.3.11 and 3.2.2.3.13).
-    /// If disabled, the packet is passed to the control service, which can reject
+    /// If disabled, the packet is passed to the protocol service, which can reject
     /// individual topic filters with `SubscribeAck` reason codes.
     ///
     /// By default the check is enabled.

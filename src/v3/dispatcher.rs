@@ -17,7 +17,8 @@ use super::control::{
 };
 use super::{Session, publish::Publish, shared::Ack, shared::MqttShared};
 
-/// Build per-session dispatchers with sequential, bounded protocol-message handling.
+/// Build per-session dispatchers with bounded protocol-message handling, sequential
+/// except for pings.
 pub(super) fn factory<AppSt, Sf, Ctl>(
     publish: Sf,
     control: Ctl,
@@ -233,7 +234,7 @@ where
                                 .borrow_mut()
                                 .insert(pid, InFlight::Publish(publish.qos));
                         }
-                        // a re-delivery keeps the packet id [MQTT-2.3.1-2], [MQTT-3.3.1-1]
+                        // a re-delivery keeps the packet id [MQTT-2.3.1-3], [MQTT-3.3.1-1]
                         // and is not a new publication until the ack is sent [MQTT-4.3.2-2],
                         // for QoS 2 irrespective of DUP [MQTT-4.3.3-2],
                         // the ack of the first delivery acks both
@@ -646,7 +647,7 @@ mod tests {
         assert!(size_of::<Slot>() < size_of::<codec::Encoded>());
     }
 
-    /// STATEMENT: A new publication cannot reuse a packet identifier while its first delivery is pending.
+    /// STATEMENT: A new `QoS 1` publication cannot reuse a packet identifier while its first delivery is pending.
     ///
     /// HOW:
     /// - Poll a slow `QoS 1` publication once, then submit another non-duplicate publication with the same identifier.

@@ -198,7 +198,7 @@ async fn test_keepalive2() {
 /// - Send only five bytes of the next encoded publish, wait two seconds, and assert that the
 ///   control service observed `ReadTimeout`.
 #[ntex::test]
-async fn test_keepalive3() {
+async fn test_frame_read_timeout() {
     let ka = Arc::new(AtomicBool::new(false));
     let ka2 = ka.clone();
 

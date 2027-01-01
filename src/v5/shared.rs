@@ -32,8 +32,6 @@ bitflags::bitflags! {
         const DISCONNECT      = 0b0010_0000; // Disconnect frame is sent
         /// Records that the peer has sent DISCONNECT.
         const DISCONNECT_RECV = 0b0100_0000; // Disconnect frame is received
-        /// Marker for a dispatcher stop notification.
-        const STOPPED         = 0b1000_0000; // DispatchItem::Stop() is sent
         /// Marks the client side of the connection.
         const CLIENT          = 0b1_0000_0000; // Client side of the connection
         /// Set after PINGREQ until the matching PINGRESP is received.
@@ -64,8 +62,6 @@ pub struct MqttShared {
     queues: RefCell<MqttSharedQueues>,
     /// Publishes waiting for send credit, encoded in queue order.
     send_queue: RefCell<SendQueue>,
-    /// Encoding failure retained when an outgoing streaming payload is abandoned.
-    encode_error: Cell<Option<error::EncodeError>>,
     /// Open outgoing stream and its remaining payload bytes; `None` when no stream is open.
     streaming: Cell<Option<(u64, num::NonZeroU32)>>,
     /// Identifier for the next outgoing stream, wrapping.
@@ -161,7 +157,6 @@ impl MqttShared {
             flags: Cell::new(Flags::QOS_ATLEAST),
             payload: PayloadSource::default(),
             on_publish_ack: Cell::new(None),
-            encode_error: Cell::new(None),
             streaming: Cell::new(None),
             next_stream: Cell::new(0),
             deferred: Cell::new(None),
@@ -176,7 +171,7 @@ impl MqttShared {
 
     /// Returns publish credit not already claimed by in-flight or queued publishes.
     ///
-    /// Subscription flows do not consume the peer's Receive Maximum [MQTT-4.9.0-1].
+    /// Subscription flows do not consume the peer's Receive Maximum [MQTT-4.9.0-3].
     pub(super) fn credit(&self) -> usize {
         self.cap
             .get()
@@ -295,8 +290,6 @@ impl MqttShared {
     /// Terminates a connection whose outgoing streaming payload was abandoned incomplete.
     pub(super) fn streaming_dropped(&self) {
         self.force_close();
-        self.encode_error
-            .set(Some(error::EncodeError::PublishIncomplete));
     }
 
     /// Returns whether the transport still accepts connection operations.
@@ -396,8 +389,9 @@ impl MqttShared {
     /// Waits for publish write capacity, returning `false` if the connection closes.
     ///
     /// Write backpressure is the I/O-level flag, set as soon as the write
-    /// buffer reaches the high watermark. A streaming payload in progress goes
-    /// first, publishes cannot interleave with it.
+    /// buffer reaches the high watermark. Without it returns at once, even during a
+    /// streaming payload, and encoding the publish fails. With it also waits for
+    /// a streaming payload in progress.
     async fn wait_writable(&self) -> bool {
         loop {
             if !self.is_active() {
@@ -566,7 +560,7 @@ impl MqttShared {
     /// Grants send credit to the queue head if the peer's Receive Maximum allows it.
     ///
     /// The head keeps the credit until its publish is in flight, so that the number
-    /// of in-flight publishes stays within the peer's Receive Maximum [MQTT-4.9.0-1].
+    /// of in-flight publishes stays within the peer's Receive Maximum [MQTT-4.9.0-2].
     fn grant(&self, queues: &MqttSharedQueues) {
         self.send_queue
             .borrow_mut()

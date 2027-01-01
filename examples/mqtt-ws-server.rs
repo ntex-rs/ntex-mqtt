@@ -61,14 +61,14 @@ fn mqtt_server() -> impl Service<(), IoBoxed, Res = (), Error = io::Error> {
         })
 }
 
-/// Mqtt server factory
+/// Http server factory, accepts WebSocket connections only
 fn http_server<F: Filter>(
     mqtt: PipelineBinding<IoBoxed, (), io::Error>,
 ) -> impl Service<(), Io<F>, Res = (), Error = DispatchError> {
     HttpService::new(async |_| {
         // ntex::web could be used for normal http
         //
-        // this impl doe not allow http
+        // this impl does not allow http
         Ok::<_, io::Error>(Response::NotFound().body("Use WebSocket proto"))
     })
     // websocket handler, we need to verify websocket handshake
@@ -131,9 +131,9 @@ async fn main() -> std::io::Result<()> {
     // std::env::set_var("RUST_LOG", "ntex=info,ntex_io=info,ntex_mqtt=trace,mqtt_ws_server=trace");
     env_logger::init();
 
-    // create self-signed certificates using:
-    //   openssl req -x509 -nodes -subj '/CN=localhost' -newkey rsa:4096 -keyout examples/key8.pem -out examples/cert.pem -days 365 -keyform PEM
-    //   openssl rsa -in examples/key8.pem -out examples/key.pem
+    // the example uses the certificate of the tests, create a new self-signed one using:
+    //   openssl req -x509 -nodes -subj '/CN=localhost' -newkey rsa:4096 -keyout tests/key8.pem -out tests/cert.pem -days 365 -keyform PEM
+    //   openssl rsa -in tests/key8.pem -out tests/key.pem
     let mut builder = ssl::SslAcceptor::mozilla_intermediate(SslMethod::tls()).unwrap();
     builder
         .set_private_key_file("./tests/key.pem", SslFiletype::PEM)
@@ -155,7 +155,7 @@ async fn main() -> std::io::Result<()> {
                 // first switch to ssl stream
                 SslAcceptor::new(acceptor.clone())
                     .map_err(io::Error::other)
-                    // we need to read first 4 bytes and detect protocol GET or MQTT
+                    // we need to read first 8 bytes and detect protocol GET or MQTT
                     .and_then(async move |io: Io<_>| {
                         println!("Connection is established, select protocol");
 

@@ -189,7 +189,7 @@ where
                                 .borrow_mut()
                                 .insert(pid, InFlight::Publish(publish.qos));
                         }
-                        // a re-delivery keeps the packet id [MQTT-2.3.1-2], [MQTT-3.3.1-1]
+                        // a re-delivery keeps the packet id [MQTT-2.3.1-3], [MQTT-3.3.1-1]
                         // and is not a new publication until the ack is sent [MQTT-4.3.2-2],
                         // for QoS 2 irrespective of DUP [MQTT-4.3.3-2],
                         // the ack of the first delivery acks both
@@ -468,7 +468,7 @@ mod tests {
         })
     }
 
-    /// STATEMENT: A second non-duplicate publication cannot reuse an identifier whose handler is still running.
+    /// STATEMENT: A second non-duplicate `QoS 1` publication cannot reuse an identifier whose handler is still running.
     ///
     /// HOW:
     /// - Start a `QoS` 1 publication using a deliberately slow publish service.

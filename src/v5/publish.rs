@@ -35,13 +35,16 @@ impl Publish {
     }
 
     #[inline]
-    /// Returns whether the client marked this publish as a possible redelivery.
+    /// Returns whether the sender marked this publish as a possible redelivery.
     pub fn dup(&self) -> bool {
         self.pkt.dup
     }
 
     #[inline]
-    /// Returns whether the client requested retaining this message for future subscribers.
+    /// Returns the retain flag.
+    ///
+    /// A client sets it to request retaining the message for future subscribers, a server
+    /// sets it for a retained message.
     pub fn retain(&self) -> bool {
         self.pkt.retain
     }
@@ -121,7 +124,7 @@ impl Publish {
         self.payload.read_all().await
     }
 
-    /// Take the payload out of the message, leaving an empty `Payload` behind.
+    /// Take the payload out of the message, leaving a consumed `Payload` behind.
     pub fn take_payload(&mut self) -> Payload {
         mem::take(&mut self.payload)
     }

@@ -196,7 +196,7 @@ fn decode_subscribe_packet(src: &mut Bytes) -> Result<Packet, DecodeError> {
         let topic = ByteString::decode(src)?;
         ensure!(src.remaining() >= 1, DecodeError::InvalidLength);
         // [MQTT-3.8.3-4] reserved bits of requested QoS must be zero,
-        // QoS must be 0, 1 or 2 (3.1.1, 3.8.3.1)
+        // QoS must be 0, 1 or 2 (3.1.1, 3.8.3)
         let qos = src.get_u8().try_into()?;
         topic_filters.push((topic, qos));
     }

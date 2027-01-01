@@ -43,6 +43,9 @@ impl<St> Connect<St> {
 
     #[inline]
     /// Returns mutable access to the decoded `CONNECT` packet before acknowledgement.
+    ///
+    /// Changes do not affect the connection, its limits, keep-alive and will are taken
+    /// from the received packet.
     pub fn packet_mut(&mut self) -> &mut codec::Connect {
         &mut self.pkt
     }
@@ -157,7 +160,8 @@ const DEFAULT_KEEPALIVE: u16 = 30;
 
 /// Keep-alive timeout for a keep-alive interval, 1.2 times of it rounded up
 ///
-/// It is below the 1.5 times limit of [MQTT-3.1.2-22] (MQTT 5.0, 3.1.2.10).
+/// It is below the 1.5 times limit of [MQTT-3.1.2-22] (MQTT 5.0, 3.1.2.10), except for
+/// intervals of 1 and 2 seconds, which time out after 2 and 3 seconds.
 fn keep_alive_timeout(keep_alive: u16) -> u16 {
     keep_alive.saturating_add(keep_alive.div_ceil(5))
 }
@@ -235,7 +239,8 @@ impl<St> ConnectAck<St> {
     /// `server_keepalive_sec` is set to the timeout only if it is not set explicitly
     /// and the timeout is lower than the client's keep-alive, or the client's
     /// keep-alive is 0. If `server_keepalive_sec` is set, the server closes
-    /// the connection after 1.2 times of it, otherwise after exactly this timeout.
+    /// the connection after 1.2 times of it, rounded up, otherwise after exactly this
+    /// timeout. `Some(0)`, set by [`with`](Self::with), disables the timeout.
     ///
     /// By default the server sets `server_keepalive_sec` to 30 seconds if the client's
     /// keep-alive is 0, and closes the connection after 1.2 times of
@@ -274,6 +279,12 @@ impl<St> ConnectAck<St> {
     ///
     /// Its negotiated limits are applied to the accepted connection. An explicit
     /// `server_keepalive_sec` takes precedence over [`Self::keep_alive`].
+    ///
+    /// A failure `reason_code` does not reject the connection, use [`Connect::failed`]
+    /// or [`Connect::fail_with`]. `response_info` is removed unless the client requested it.
+    ///
+    /// If the client id of the `CONNECT` packet is empty, set `assigned_client_id`, the
+    /// server does not generate one [MQTT-3.2.2-16].
     ///
     /// The connection is rejected if the will of the received `CONNECT` packet exceeds
     /// `max_qos`, or is retained while `retain_available` is `false`. The session is

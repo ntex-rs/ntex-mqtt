@@ -32,6 +32,9 @@ pub struct Connect<A: Address> {
 impl<A: Address> Connect<A> {
     #[inline]
     /// Build a connection request with a default `CONNECT` packet.
+    ///
+    /// Set [`client_id`](Self::client_id) or [`clean_session`](Self::clean_session),
+    /// otherwise the handshake fails with `EncodeError::MalformedPacket`.
     pub fn new(addr: A) -> Self {
         Self {
             addr,
@@ -70,8 +73,7 @@ impl<A: Address> Connect<A> {
     #[must_use]
     /// Set the keep-alive interval in seconds.
     ///
-    /// Zero disables keep-alive and is the default. Values above `u16::MAX`
-    /// are truncated to their low 16 bits.
+    /// Zero disables keep-alive and is the default.
     pub fn keep_alive(mut self, val: Seconds) -> Self {
         self.pkt.keep_alive = val.seconds() as u16;
         self
@@ -101,6 +103,9 @@ impl<A: Address> Connect<A> {
     #[inline]
     #[must_use]
     /// Set the password bytes sent to the broker.
+    ///
+    /// A password requires a username, otherwise the handshake fails with
+    /// `EncodeError::MalformedPacket`.
     pub fn password(mut self, val: Bytes) -> Self {
         self.pkt.password = Some(val);
         self

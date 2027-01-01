@@ -16,6 +16,9 @@ type HandlerService<AppSt, E> = BoxService<Session<AppSt>, Publish, (), E>;
 ///
 /// Matched path captures are available through `Publish::topic`. MQTT subscription
 /// wildcards are not routing patterns; use path captures such as `sensors/{id}`.
+///
+/// A leading `/` is ignored: `a` and `/a` are one resource, although they are
+/// different MQTT topics.
 pub struct Router<AppSt, Err> {
     /// Topic patterns mapped to indices in `handlers`.
     router: RouterBuilder<usize>,
@@ -59,7 +62,7 @@ where
     ///
     /// # Panics
     ///
-    /// Panics if `address` contains a malformed path pattern.
+    /// Panics if `address` contains a malformed path pattern or repeats a parameter name.
     pub fn resource<T, F, U>(mut self, address: T, service: F) -> Self
     where
         T: IntoPattern,

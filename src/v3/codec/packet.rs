@@ -188,7 +188,7 @@ impl From<Connect> for Packet {
 }
 
 impl Packet {
-    /// Returns the MQTT control packet type value
+    /// Returns the first fixed-header byte, including required reserved flag bits.
     pub fn packet_type(&self) -> u8 {
         match self {
             Packet::Connect(_) => packet_type::CONNECT,

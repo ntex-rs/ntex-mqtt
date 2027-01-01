@@ -287,7 +287,7 @@ where
 
                     if let Some(pid) = packet_id {
                         redelivered = match inner.inflight.get(&pid).copied() {
-                            // a re-delivery keeps the packet id [MQTT-3.3.1-1] and is not
+                            // a re-delivery keeps the packet id [MQTT-4.4.0-1] and is not
                             // a new message until PUBACK is sent [MQTT-4.3.2-5],
                             // for QoS 2 irrespective of DUP [MQTT-4.3.3-10],
                             // the ack of the first delivery acks both
@@ -799,11 +799,11 @@ mod tests {
     use crate::{error, v5::MqttSink, v5::codec};
     use ntex_util::{future::lazy, time::Millis, time::sleep};
 
-    /// STATEMENT: Ordered response slots remain smaller than full packets and large protocol payloads.
+    /// STATEMENT: Ordered response slots are bounded by a publish acknowledgement, and `Packet` does not embed large packets.
     ///
     /// HOW:
     /// - Compare `QueueSlot<MqttShared>` against a publish acknowledgement and `Packet`.
-    /// - Check that `Packet` is smaller than `Disconnect` and `Auth`, confirming large variants are boxed.
+    /// - Check that `Packet` is smaller than `Auth` and than `Disconnect` with a tag, so both variants are boxed.
     #[test]
     fn test_queue_slot_size() {
         use std::mem::size_of;

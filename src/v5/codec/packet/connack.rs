@@ -24,6 +24,8 @@ pub struct ConnectAck {
     pub session_expiry_interval_secs: Option<u32>,
     /// Receive Maximum property, the number of `QoS` 1 and `QoS` 2 publications
     /// the Server is willing to process concurrently.
+    ///
+    /// Defaults to 65,535 if the property is absent.
     pub receive_max: NonZeroU16,
     /// Maximum `QoS` property, the highest `QoS` level the Server supports.
     ///
@@ -41,15 +43,23 @@ pub struct ConnectAck {
     /// Zero means the Server does not accept any Topic Alias.
     pub topic_alias_max: u16,
     /// Retain Available property, whether the Server supports retained messages.
+    ///
+    /// Defaults to `true` if the property is absent.
     pub retain_available: bool,
     /// Wildcard Subscription Available property, whether the Server supports
     /// Wildcard Subscriptions.
+    ///
+    /// Defaults to `true` if the property is absent.
     pub wildcard_subscription_available: bool,
     /// Subscription Identifiers Available property, whether the Server supports
     /// Subscription Identifiers.
+    ///
+    /// Defaults to `true` if the property is absent.
     pub subscription_identifiers_available: bool,
     /// Shared Subscription Available property, whether the Server supports
     /// Shared Subscriptions.
+    ///
+    /// Defaults to `true` if the property is absent.
     pub shared_subscription_available: bool,
     /// Server Keep Alive property, in seconds.
     ///
@@ -64,6 +74,8 @@ pub struct ConnectAck {
     /// Authentication Method property, the name of the authentication method in use.
     pub auth_method: Option<ByteString>,
     /// Authentication Data property, its content is defined by the authentication method.
+    ///
+    /// It requires `auth_method`.
     pub auth_data: Option<Bytes>,
     /// Reason String property, a human readable string designed for diagnostics.
     pub reason_string: Option<ByteString>,

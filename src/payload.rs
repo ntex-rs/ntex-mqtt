@@ -100,6 +100,9 @@ impl PayloadSource {
 /// Payloads contain either fixed bytes or a stream of chunks. Reading consumes
 /// bytes even through a shared reference; subsequent reads observe only the
 /// remaining data. The default payload is empty and already consumed.
+///
+/// Dropping a streamed payload before its last chunk is received closes the
+/// connection.
 pub struct Payload {
     /// Single-use fixed bytes or the receiver of a chunked payload stream.
     pl: Either<Cell<Option<Bytes>>, PlStream>,
@@ -156,7 +159,10 @@ impl Payload {
     }
 
     #[must_use]
-    /// Take the payload, leaving an empty payload in its place
+    /// Take the payload, leaving a consumed one in its place.
+    ///
+    /// [`read`](Self::read) of the consumed payload returns `None` and
+    /// [`read_all`](Self::read_all) returns [`PayloadError::Consumed`].
     pub fn take(&mut self) -> Payload {
         Payload {
             pl: mem::replace(&mut self.pl, Either::Left(Cell::new(None))),

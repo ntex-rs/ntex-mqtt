@@ -159,7 +159,7 @@ where
 
                     if let Some(pid) = packet_id {
                         redelivered = match inner.inflight.get(&pid).copied() {
-                            // a re-delivery keeps the packet id [MQTT-3.3.1-1] and is not
+                            // a re-delivery keeps the packet id [MQTT-4.4.0-1] and is not
                             // a new message until PUBACK is sent [MQTT-4.3.2-5],
                             // for QoS 2 irrespective of DUP [MQTT-4.3.3-10],
                             // the ack of the first delivery acks both

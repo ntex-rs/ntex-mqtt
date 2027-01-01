@@ -50,6 +50,7 @@ type ControlPipeline<AppSt, E, Err> =
 /// factories receive `Session<AppSt>` state object as an argument. Publish service
 /// handles `Publish` packet. On success, server sends `PublishAck` packet for `QoS 1`
 /// or `PublishReceived` packet for `QoS 2` to the client, nothing is sent for `QoS 0`.
+/// `QoS 2` is off by default, see [`MqttServiceConfig::set_max_qos()`](crate::MqttServiceConfig::set_max_qos).
 /// A publish error is reported to the connection control service. The protocol
 /// service receives `PublishRelease`, `Ping`, `Subscribe`, `Unsubscribe`, and
 /// `Disconnect` messages; other delivery acknowledgments are handled internally.
@@ -61,7 +62,7 @@ where
 {
     /// Factory for application publish handlers created after a successful handshake.
     publish: Pub,
-    /// Factory for sequential protocol-message handling.
+    /// Factory for protocol-message handling, sequential except for pings.
     protocol: P,
     /// Middleware applied to the decoded-packet dispatcher.
     middleware: M,
@@ -160,7 +161,7 @@ where
     #[must_use]
     /// Replace the entire decoded-packet middleware stack.
     ///
-    /// This removes the default in-flight limiter unless the replacement includes it.
+    /// This also removes the default in-flight limiter.
     pub fn replace_middlewares<U>(self, mw: U) -> MqttServer<St, AppSt, Err, Pub, P, U> {
         MqttServer {
             middleware: mw,

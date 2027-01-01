@@ -1,6 +1,6 @@
 # Changes
 
-## [10.1.0] - unreleased
+## [10.1.0] - 2027-01-01
 
 * v3, v5: Fix a stalled streamed publish keeping the connection open forever. A part
   of the packet received together with a keep-alive or frame-read timer expiry
