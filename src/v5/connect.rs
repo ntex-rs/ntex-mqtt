@@ -58,6 +58,13 @@ impl<St> Connect<St> {
 
     #[inline]
     /// Returns the connection transport.
+    ///
+    /// If the client sent an authentication method, the connect service can exchange `AUTH`
+    /// packets with it before `CONNACK`. Use a separate [`codec::Codec`], set its
+    /// size limits, and check the packets, the server does not. The exchange needs its own
+    /// timeout, [`MqttServiceConfig::set_connect_timeout()`] covers only the `CONNECT` packet.
+    ///
+    /// [`MqttServiceConfig::set_connect_timeout()`]: crate::MqttServiceConfig::set_connect_timeout
     pub fn io(&self) -> &IoBoxed {
         &self.io
     }
@@ -281,7 +288,9 @@ impl<St> ConnectAck<St> {
     /// `server_keepalive_sec` takes precedence over [`Self::keep_alive`].
     ///
     /// A failure `reason_code` does not reject the connection, use [`Connect::failed`]
-    /// or [`Connect::fail_with`]. `response_info` is removed unless the client requested it.
+    /// or [`Connect::fail_with`]. `response_info` is removed unless the client requested it,
+    /// `auth_method` and `auth_data` are removed if `CONNECT` has no authentication method.
+    /// If it has one, set the same `auth_method` in a successful `CONNACK` [MQTT-4.12.0-5].
     ///
     /// If the client id of the `CONNECT` packet is empty, set `assigned_client_id`, the
     /// server does not generate one [MQTT-3.2.2-16].

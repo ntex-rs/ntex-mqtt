@@ -191,6 +191,13 @@ where
                     Err(MqttClientError::Ack(pkt).into())
                 }
             }
+            Decoded::Packet(Packet::Auth(_), ..) => {
+                Err(MqttClientError::from(MqttProtocolError::unexpected_packet(
+                    crate::types::packet_type::AUTH,
+                    "AUTH exchange before CONNACK is not supported",
+                ))
+                .into())
+            }
             Decoded::Packet(packet, ..) => {
                 Err(MqttClientError::from(MqttProtocolError::unexpected_packet(
                     packet.packet_type(),

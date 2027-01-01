@@ -12,7 +12,11 @@ use crate::{error, types::QoS, v5::codec};
 /// handled concurrently by the publish service.
 #[derive(Debug)]
 pub enum ProtocolMessage {
-    /// `Auth` packet from a client
+    /// `Auth` packet from a client, it starts or continues re-authentication
+    ///
+    /// The handler must check the authentication method, the server does not compare it with
+    /// the one in `CONNECT`. A client that sent no method must not send `AUTH`
+    /// [MQTT-4.12.0-7], other clients must use the same method [MQTT-4.12.1-1].
     Auth(Auth),
     /// `PublishRelease` packet from a client
     PublishRelease(PublishRelease),
