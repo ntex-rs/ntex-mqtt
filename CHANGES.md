@@ -151,6 +151,22 @@
 * v3, v5: Keep the keep-alive timer registered while a packet is handled, previously it
   was removed and registered again for every packet
 
+* v5: `DISCONNECT` returned by a protocol handler is sent before the connection closes, it was
+  always dropped. The client does not send it if the server already sent one
+
+* v3, v5: `QoS 0` publishes started in the handshake service are sent after `CONNACK`, previously
+  they were sent before it. Do not await them in the handshake service, it would never finish
+  [MQTT-3.2.0-1]
+
+* v5: A packet other than `DISCONNECT` returned by the control service no longer prevents the
+  `DISCONNECT` of a later error
+
+* v3, v5: The `publish_ack_cb` callback is no longer called on disconnect for a `QoS 2` publish
+  whose `send_exactly_once()` future was dropped
+
+* v5: `MqttSink::is_disconnect_recv()` of a client returns `true` after the server sends
+  `DISCONNECT`
+
 ## [10.0.2] - 2026-11-17
 
 * Decode input received together with a keep-alive or frame-read timer expiry before

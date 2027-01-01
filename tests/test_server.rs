@@ -8,7 +8,7 @@ use std::{cell::RefCell, future::Future, pin::Pin, rc::Rc, time::Duration};
 
 use ntex::io::{CloseReason, IoConfig, testing::IoTest};
 use ntex::service::{Pipeline, Service, cfg::SharedCfg, fn_service};
-use ntex::time::{Millis, Seconds, sleep};
+use ntex::time::{Millis, Seconds, sleep, timeout};
 use ntex::util::{BytePages, ByteString, Bytes, join_all, lazy};
 use ntex::{codec::Encoder, server};
 
@@ -2450,6 +2450,44 @@ async fn test_handshake_fail() -> std::io::Result<()> {
     );
 
     Ok(())
+}
+
+/// STATEMENT: QoS 0 publishes started by the connect handler are written after `CONNACK`
+/// [MQTT-3.2.0-1].
+///
+/// HOW:
+/// - Start a complete and a streamed QoS 0 publish from the connect handler and delay its acknowledgement.
+/// - Assert that a raw client receives `CONNACK` first, then both publishes.
+#[ntex::test]
+async fn test_handshake_publish_order() {
+    let srv = server::test_server(async |_| {
+        MqttServer::new(async |_: Publish| Ok::<_, TestError>(())).build(async |msg: Connect| {
+            let sink = msg.sink();
+            ntex::rt::spawn(async move { sink.publish("a").send_at_most_once("1".into()).await });
+            let sink = msg.sink();
+            ntex::rt::spawn(async move {
+                let stream = sink.publish("b").stream_at_most_once(1).await.unwrap();
+                stream.send("2".into()).await.unwrap();
+            });
+            sleep(Millis(50)).await;
+            Ok::<_, TestError>(msg.ack(St, false))
+        })
+    });
+
+    let (io, codec) = connect_raw(&srv).await;
+    assert!(matches!(
+        io.recv(&codec).await.unwrap().unwrap(),
+        Decoded::Packet(Packet::ConnectAck(_), _)
+    ));
+    let mut topics = Vec::new();
+    while topics.len() < 2 {
+        let pkt = timeout(Millis(1000), io.recv(&codec)).await.unwrap();
+        if let Decoded::Publish(pkt, ..) = pkt.unwrap().unwrap() {
+            topics.push(pkt.topic);
+        }
+    }
+    topics.sort();
+    assert_eq!(topics, ["a", "b"]);
 }
 
 /// STATEMENT: Invalid last-will topics are rejected before the connect handler runs.

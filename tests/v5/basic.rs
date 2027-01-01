@@ -1446,14 +1446,55 @@ async fn test_handshake_will_limits() -> std::io::Result<()> {
     Ok(())
 }
 
+/// STATEMENT: QoS 0 publishes started by the handshake service are written after `CONNACK`
+/// [MQTT-3.2.0-1].
+///
+/// HOW:
+/// - Start a complete and a streamed QoS 0 publish from the handshake service and delay its
+///   acknowledgment.
+/// - Assert that a raw client receives `CONNACK` first, then both publishes.
+#[ntex::test]
+async fn test_handshake_publish_order() {
+    let srv = server::test_server(async |_| {
+        MqttServer::new(async |p: Publish| Ok::<_, TestError>(p.ack())).build(
+            async |msg: Connect| {
+                let sink = msg.sink();
+                rt::spawn(async move { sink.publish("a").send_at_most_once("1".into()).await });
+                let sink = msg.sink();
+                rt::spawn(async move {
+                    let stream = sink.publish("b").stream_at_most_once(1).await.unwrap();
+                    stream.send("2".into()).await.unwrap();
+                });
+                sleep(Millis(50)).await;
+                Ok::<_, TestError>(msg.ack(St))
+            },
+        )
+    });
+
+    let (io, codec) = connect_raw(&srv).await;
+    assert!(matches!(
+        io.recv(&codec).await.unwrap().unwrap(),
+        Decoded::Packet(Packet::ConnectAck(_), _)
+    ));
+    let mut topics = Vec::new();
+    while topics.len() < 2 {
+        let pkt = timeout(Millis(1000), io.recv(&codec)).await.unwrap();
+        if let Decoded::Publish(pkt, ..) = pkt.unwrap().unwrap() {
+            topics.push(pkt.topic);
+        }
+    }
+    topics.sort();
+    assert_eq!(topics, ["a", "b"]);
+}
+
 /// STATEMENT: Sends started by the handshake service fail if the handshake does not complete.
 ///
 /// HOW:
-/// - Start a readiness wait and a QoS 1 publish from the handshake service, both wait for send
-///   credit.
+/// - Start a readiness wait, a QoS 0 and a QoS 1 publish from the handshake service, all of them
+///   wait for the handshake.
 /// - Accept a connection with a will above the maximum QoS, refuse the connection, return a
 ///   service error, or drop the connection future.
-/// - Assert that the wait returns `false` and the publish fails.
+/// - Assert that the wait returns `false` and both publishes fail.
 #[ntex::test]
 async fn test_failed_handshake_releases_sink() {
     for stage in ["will", "refused", "error", "dropped"] {
@@ -1465,6 +1506,11 @@ async fn test_failed_handshake_releases_sink() {
                 rt::spawn(async move {
                     let ready = sink.ready().await;
                     cnt.set(cnt.get() + usize::from(!ready));
+                });
+                let (sink, cnt) = (msg.sink(), failed2.clone());
+                rt::spawn(async move {
+                    let res = sink.publish("test").send_at_most_once(Bytes::new()).await;
+                    cnt.set(cnt.get() + usize::from(res.is_err()));
                 });
                 let (sink, cnt) = (msg.sink(), failed2.clone());
                 rt::spawn(async move {
@@ -1499,8 +1545,8 @@ async fn test_failed_handshake_releases_sink() {
         assert_eq!(res.is_err(), stage == "dropped");
         assert!(!matches!(res, Ok(Ok(()))));
         assert!(
-            poll_until(|| failed.get() == 2).await,
-            "{stage}: {} of 2 sends failed",
+            poll_until(|| failed.get() == 3).await,
+            "{stage}: {} of 3 sends failed",
             failed.get()
         );
     }
@@ -1767,12 +1813,14 @@ async fn test_packets_after_disconnect() {
     assert_eq!(*proto.lock().unwrap(), vec!["disconnect"]);
 }
 
-/// STATEMENT: Protocol handlers that request disconnection currently close the connection
-/// without a response packet.
+/// STATEMENT: `DISCONNECT` returned by a protocol handler is sent before the connection closes,
+/// unless the peer already sent one.
 ///
 /// HOW:
-/// - Return `disconnect` for a ping and `disconnect_with` for an incoming disconnect.
-/// - Send each packet on a separate connection and assert end of stream without a reply.
+/// - Return `disconnect` for a ping, `disconnect_with` for a subscription and for an incoming
+///   disconnect.
+/// - Send each packet on a separate connection. Assert the returned `DISCONNECT` and the end of
+///   stream, and only the end of stream for the incoming disconnect.
 #[ntex::test]
 async fn test_protocol_disconnect() {
     let srv = server::test_server(async |_| {
@@ -1780,22 +1828,34 @@ async fn test_protocol_disconnect() {
             .protocol(async |msg: ProtocolMessage| {
                 Ok::<_, TestError>(match msg {
                     ProtocolMessage::Ping(_) => msg.disconnect(),
-                    ProtocolMessage::Disconnect(_) => msg.disconnect_with(codec::Disconnect::new(
+                    _ => msg.disconnect_with(codec::Disconnect::new(
                         codec::DisconnectReasonCode::ServerBusy,
                     )),
-                    _ => msg.ack(),
                 })
             })
             .build(connect)
     });
 
-    // BUG: the DISCONNECT packet is dropped, the io is closed before it is
-    // encoded, see src/v5/dispatcher.rs:680
-    let (io, codec) = handshake(&srv).await;
-    io.send(Encoded::Packet(Packet::PingRequest), &codec)
-        .await
-        .unwrap();
-    assert!(io.recv(&codec).await.unwrap().is_none());
+    let subscribe = Packet::Subscribe(codec::Subscribe {
+        packet_id: pid(1),
+        id: None,
+        user_properties: Default::default(),
+        topic_filters: vec![("a".into(), sub_opts(QoS::AtMostOnce, false))],
+    });
+    for (pkt, reason) in [
+        (
+            Packet::PingRequest,
+            codec::DisconnectReasonCode::NormalDisconnection,
+        ),
+        (subscribe, codec::DisconnectReasonCode::ServerBusy),
+    ] {
+        let (io, codec) = handshake(&srv).await;
+        assert_eq!(
+            send_recv(&io, &codec, Encoded::Packet(pkt)).await,
+            codec::Disconnect::new(reason).into()
+        );
+        assert!(io.recv(&codec).await.unwrap().is_none());
+    }
 
     // a DISCONNECT is never answered with a DISCONNECT
     let (io, codec) = handshake(&srv).await;

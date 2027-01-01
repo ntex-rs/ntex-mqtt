@@ -408,15 +408,16 @@ async fn test_server_protocol_generic_ack() {
         Packet::PublishComplete(_)
     ));
 
-    // AUTH is not supported by the generic ack, connection is terminated.
-    // BUG: the `ImplementationSpecificError` DISCONNECT is dropped, see
-    // `src/v5/dispatcher.rs:680` (the io is closed before the response is encoded)
+    // AUTH is not supported by the generic ack, connection is terminated
     let auth = codec::Auth {
         reason_code: codec::AuthReasonCode::ReAuth,
         auth_method: Some(ByteString::from_static("m")),
         ..Default::default()
     };
-    io.send(Encoded::Packet(auth.into()), &codec).await.unwrap();
+    assert_eq!(
+        send_recv(&io, &codec, Encoded::Packet(auth.into())).await,
+        codec::Disconnect::new(codec::DisconnectReasonCode::ImplementationSpecificError).into()
+    );
     assert!(io.recv(&codec).await.unwrap().is_none());
 
     // DISCONNECT ack just closes the connection
@@ -432,8 +433,8 @@ async fn test_server_protocol_generic_ack() {
 ///
 /// HOW:
 /// - Start a server without a custom protocol service and assert a ping response.
-/// - Send a subscription and assert closure without a reply, then repeat the closure check for
-///   a disconnect on a fresh connection.
+/// - Send a subscription and assert an `UnspecifiedError` disconnect and closure. Send a
+///   disconnect on a fresh connection and assert closure without a reply.
 #[ntex::test]
 async fn test_server_default_protocol_service() {
     let srv = server::test_server(async |_| {
@@ -447,9 +448,7 @@ async fn test_server_default_protocol_service() {
         Packet::PingResponse
     );
 
-    // ... and terminates the connection for any other control packet.
-    // BUG: the `UnspecifiedError` DISCONNECT is dropped, see
-    // `src/v5/dispatcher.rs:680` (the io is closed before the response is encoded)
+    // ... and terminates the connection for any other control packet
     let subscribe = Packet::Subscribe(codec::Subscribe {
         packet_id: pid(1),
         id: None,
@@ -459,7 +458,10 @@ async fn test_server_default_protocol_service() {
             sub_opts(QoS::AtMostOnce, false),
         )],
     });
-    io.send(Encoded::Packet(subscribe), &codec).await.unwrap();
+    assert_eq!(
+        send_recv(&io, &codec, Encoded::Packet(subscribe)).await,
+        codec::Disconnect::new(codec::DisconnectReasonCode::UnspecifiedError).into()
+    );
     assert!(io.recv(&codec).await.unwrap().is_none());
 
     // DISCONNECT is acked by closing the connection

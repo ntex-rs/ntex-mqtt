@@ -78,7 +78,8 @@ impl<St> Connect<St> {
     /// Create a sink handle sharing this connection’s transport and acknowledgment state.
     ///
     /// Outgoing acknowledgment capacity is configured when the handshake is accepted.
-    /// `QoS 1` and `QoS 2` sends wait until then, they fail if the handshake does not complete.
+    /// Publishes wait until then, they fail if the handshake does not complete. Do not await
+    /// them in the handshake service, it would never finish.
     pub fn sink(&self) -> MqttSink {
         MqttSink::new(self.shared.clone())
     }

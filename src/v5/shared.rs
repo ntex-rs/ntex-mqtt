@@ -49,7 +49,8 @@ bitflags::bitflags! {
 pub struct MqttShared {
     /// Connection handle used to encode packets, wait for writes, and close transport.
     io: IoRef,
-    /// Outbound publish limit negotiated from local configuration and peer Receive Maximum.
+    /// Outbound publish limit negotiated from local configuration and peer Receive Maximum,
+    /// zero until the handshake is accepted.
     cap: Cell<usize>,
     /// Inbound publish limit advertised locally; zero disables the dispatcher limit check.
     receive_max: Cell<u16>,
@@ -324,6 +325,7 @@ impl MqttShared {
     ///
     /// Returns `false` if the connection closes or the write-readiness wait fails.
     ///
+    /// Waits for the handshake, nothing can be sent before CONNACK [MQTT-3.2.0-1].
     /// Waits for an outgoing streaming payload to complete, packets cannot
     /// interleave with it, and for the write buffer to drain to the release
     /// threshold of write backpressure.
@@ -332,7 +334,8 @@ impl MqttShared {
             if !self.is_active() {
                 return false;
             }
-            if self.is_streaming() {
+            // the limit is never zero after the handshake
+            if self.cap.get() == 0 || self.is_streaming() {
                 self.io.waiter(STREAM_TAG).await;
                 continue;
             }
@@ -446,6 +449,11 @@ impl MqttShared {
         disconnect
     }
 
+    /// Returns whether the DISCONNECT marker is set, without claiming it.
+    pub(super) fn is_disconnect_claimed(&self) -> bool {
+        self.flags.get().contains(Flags::DISCONNECT)
+    }
+
     /// Records receipt of the peer's DISCONNECT packet.
     pub(super) fn set_disconnect_recv(&self) {
         let mut flags = self.flags.get();
@@ -485,10 +493,15 @@ impl MqttShared {
         }
     }
 
-    /// Updates the outbound publish limit and grants newly available credit to the queue head.
+    /// Sets the outbound publish limit once the handshake is accepted and starts waiting
+    /// publishes.
+    ///
+    /// The caller must encode CONNACK without awaiting, `cap` must not be zero.
     pub(super) fn set_cap(&self, cap: usize) {
         self.cap.set(cap);
         self.grant(&self.queues.borrow());
+        // `QoS 0` publishes waiting for the handshake
+        self.io.wake(STREAM_TAG);
     }
 
     /// Installs the callback for nonblocking publish acks and disconnect notifications.
@@ -533,8 +546,9 @@ impl MqttShared {
         self.send_queue.borrow_mut().close();
 
         if let Some(cb) = self.on_publish_ack.take() {
-            for (idx, (tx, _)) in queues.inflight.drain() {
-                if tx.is_none() {
+            for (idx, (tx, tp)) in queues.inflight.drain() {
+                // a released `QoS 2` publish has no sender either
+                if tx.is_none() && matches!(tp, AckType::Publish) {
                     (*cb)(
                         codec::PublishAck {
                             packet_id: idx,

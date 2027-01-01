@@ -176,7 +176,8 @@ where
     ///
     /// The service may return an encoded response. The adapter supplies a default
     /// disconnect for service or protocol errors if the service returns `None`,
-    /// and suppresses responses when a disconnect has already been sent.
+    /// and suppresses responses when a disconnect has already been sent. No disconnect
+    /// is sent if the service itself fails.
     pub fn control<Srv>(
         self,
         f: impl IntoServiceFactory<Srv, Session<AppSt>, Control<E>>,
