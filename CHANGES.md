@@ -136,6 +136,15 @@
 * v5: Client publishes with `subscription_ids` fail with `EncodeError::MalformedPacket`,
   previously the server closed the connection [MQTT-3.3.4-6]
 
+* v3, v5: Add `ClientRouter::start_with_control()`, the control service gets the reason the
+  connection stopped
+
+* v3, v5: Do not log "Control service is not configured" for every connection that uses the
+  default control service
+
+* Deprecate `MqttServiceConfig::set_max_send_size()`, it has no effect. Use
+  `IoConfig::set_write_backpressure()`
+
 ## [10.0.2] - 2026-11-17
 
 * Decode input received together with a keep-alive or frame-read timer expiry before

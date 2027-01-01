@@ -49,7 +49,7 @@ impl<St, E> Service<St, ProtocolMessage> for DefaultProtoSrv<E> {
             // `QoS 2` publish is already handled by publish service [MQTT-4.3.3-2]
             ProtocolMessage::PublishRelease(rel) => rel.ack(),
             pkt => {
-                log::warn!("MQTT3 Control service is not configured, pkt: {pkt:?}");
+                log::warn!("MQTT3 Protocol service is not configured, pkt: {pkt:?}");
                 pkt.disconnect()
             }
         })
