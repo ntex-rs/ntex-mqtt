@@ -222,13 +222,17 @@ where
 
                     // handle topic aliases
                     if let Some(alias) = publish.properties.topic_alias {
+                        if alias.get() > info.sink.topic_alias_max() {
+                            return Err(SpecViolation::Connect_3_1_2_26.into());
+                        }
                         if publish.topic.is_empty() {
                             // lookup topic by provided alias
                             if let Some(aliased_topic) = inner.aliases.get(&alias) {
                                 publish.topic = aliased_topic.clone();
                             } else {
+                                // MQTT 5.0, 3.3.4
                                 return Err(MqttProtocolError::violation(
-                                    DisconnectReasonCode::TopicAliasInvalid,
+                                    DisconnectReasonCode::ProtocolError,
                                     "Unknown topic alias",
                                 )
                                 .into());
@@ -244,9 +248,6 @@ where
                                     }
                                 }
                                 hash_map::Entry::Vacant(entry) => {
-                                    if alias.get() > info.sink.topic_alias_max() {
-                                        return Err(SpecViolation::Connect_3_1_2_26.into());
-                                    }
                                     let mut topic = publish.topic.clone();
                                     topic.trimdown();
                                     entry.insert(topic);

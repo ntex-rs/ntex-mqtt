@@ -262,6 +262,12 @@ impl fmt::Debug for MqttSink {
 /// A topic alias above the peer's Topic Alias Maximum is removed if the topic is present.
 /// If the topic is empty, sending fails with [`EncodeError::OverMaxTopicAlias`].
 ///
+/// A publish with an empty topic needs an alias that an earlier publish on the same
+/// connection has set, otherwise sending fails with [`EncodeError::UnknownTopicAlias`].
+/// Use the alias alone only after the send that sets or changes it has completed:
+/// publishes can wait for send credit while a later `QoS 0` publish is sent, and an
+/// alias that is about to change still selects the previous topic.
+///
 /// On a client sink, sending fails with [`EncodeError::QosNotSupported`] or
 /// [`EncodeError::RetainNotSupported`] if the server does not support the `QoS` or
 /// retained messages, and with [`EncodeError::MalformedPacket`] if the properties

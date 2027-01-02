@@ -534,6 +534,9 @@ pub enum EncodeError {
     /// Topic is empty and its alias is bigger than the Topic Alias Maximum advertised by the peer
     #[error("Topic alias is bigger than peer's Topic Alias Maximum")]
     OverMaxTopicAlias,
+    /// Topic is empty and its alias was not set by an earlier publish on this connection
+    #[error("Topic alias is not set on this connection")]
+    UnknownTopicAlias,
     /// Publish `QoS` is higher than the Maximum `QoS` advertised by the server
     #[error("QoS is higher than server's Maximum QoS")]
     QosNotSupported,

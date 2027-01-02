@@ -58,6 +58,8 @@ pub struct MqttShared {
     topic_alias_max: Cell<u16>,
     /// Largest topic alias the peer accepts; zero if it does not accept aliases.
     peer_topic_alias_max: Cell<u16>,
+    /// Topic aliases set by outgoing publishes, one bit per alias, grown on demand.
+    aliases: RefCell<Vec<u64>>,
     /// Last generated packet identifier, zero if none was generated.
     inflight_idx: Cell<u16>,
     /// Acknowledgment tracking for this connection.
@@ -155,6 +157,7 @@ impl MqttShared {
             receive_max: Cell::new(0),
             topic_alias_max: Cell::new(0),
             peer_topic_alias_max: Cell::new(0),
+            aliases: RefCell::default(),
             inflight_idx: Cell::new(0),
             flags: Cell::new(Flags::QOS_ATLEAST),
             payload: PayloadSource::default(),
@@ -629,6 +632,7 @@ impl MqttShared {
     ///
     /// Rejects a publish while another stream is open. A failed publish does not open a stream.
     /// A topic alias above the peer's maximum is removed, or rejected if the topic is empty.
+    /// An alias without a topic is rejected if no encoded publish has set it.
     /// A client publish is rejected if the server does not support its `QoS` or retain flag,
     /// or if it contains subscription identifiers.
     pub(super) fn encode_publish(
@@ -640,16 +644,22 @@ impl MqttShared {
 
         // [MQTT-3.3.2-9], [MQTT-3.3.2-11]
         let max = self.peer_topic_alias_max.get();
-        if let Some(alias) = pkt.properties.topic_alias.filter(|id| id.get() > max) {
-            if pkt.topic.is_empty() {
-                return Err(error::EncodeError::OverMaxTopicAlias);
+        if let Some(alias) = pkt.properties.topic_alias {
+            if alias.get() > max {
+                if pkt.topic.is_empty() {
+                    return Err(error::EncodeError::OverMaxTopicAlias);
+                }
+                log::trace!(
+                    "{}: Topic alias {alias} is over peer's maximum {max}, sending without it",
+                    self.tag()
+                );
+                pkt.properties.topic_alias = None;
+            } else if pkt.topic.is_empty() && !self.is_alias_set(alias) {
+                // the peer would close the connection (MQTT 5.0, 3.3.4)
+                return Err(error::EncodeError::UnknownTopicAlias);
             }
-            log::trace!(
-                "{}: Topic alias {alias} is over peer's maximum {max}, sending without it",
-                self.tag()
-            );
-            pkt.properties.topic_alias = None;
         }
+        let alias = pkt.properties.topic_alias;
 
         // [MQTT-3.2.2-11], [MQTT-3.2.2-14], [MQTT-3.3.4-6]
         if self.is_client() {
@@ -674,7 +684,29 @@ impl MqttShared {
         self.io
             .encode(Encoded::Publish(pkt, payload), &self.codec)?;
         self.streaming.set(stream);
+        if let Some(alias) = alias {
+            self.set_alias(alias);
+        }
         Ok(())
+    }
+
+    /// Checks whether an encoded publish has set the topic alias.
+    fn is_alias_set(&self, alias: num::NonZeroU16) -> bool {
+        let id = usize::from(alias.get());
+        let aliases = self.aliases.borrow();
+        aliases
+            .get(id / 64)
+            .is_some_and(|bits| bits & (1 << (id % 64)) != 0)
+    }
+
+    /// Records the topic alias of an encoded publish.
+    fn set_alias(&self, alias: num::NonZeroU16) {
+        let id = usize::from(alias.get());
+        let mut aliases = self.aliases.borrow_mut();
+        if aliases.len() <= id / 64 {
+            aliases.resize(id / 64 + 1, 0);
+        }
+        aliases[id / 64] |= 1 << (id % 64);
     }
 
     /// Appends a payload chunk to an outgoing stream.
