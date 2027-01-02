@@ -402,7 +402,7 @@ impl MqttShared {
             if !self.is_active() {
                 return false;
             }
-            if !self.io.is_wr_backpressure() {
+            if !self.io.is_write_backpressure() {
                 return true;
             }
             if !self.wait_write_ready().await {
@@ -420,7 +420,7 @@ impl MqttShared {
     /// Waiting publishes get send credit first. This does not check connection activity
     /// or whether an outgoing streaming payload prevents starting another publish.
     pub(super) fn is_ready(&self) -> bool {
-        self.has_credit() && !self.io.is_wr_backpressure()
+        self.has_credit() && !self.io.is_write_backpressure()
     }
 
     /// Returns whether a new publish can claim credit without bypassing queued publishes.
@@ -607,7 +607,7 @@ impl MqttShared {
     ///
     /// Returns `SendPacketError::Disconnected` when closed; does not check for an open stream.
     pub(super) async fn want_payload_stream(&self) -> Result<(), SendPacketError> {
-        if self.is_active() && (!self.io.is_wr_backpressure() || self.wait_write_ready().await) {
+        if self.is_active() && (!self.io.is_write_backpressure() || self.wait_write_ready().await) {
             Ok(())
         } else {
             Err(SendPacketError::Disconnected)

@@ -710,7 +710,7 @@ mod tests {
             .await
             .unwrap();
         assert!(lazy(|cx| io.poll_flush(cx, false).is_pending()).await);
-        assert!(io.is_wr_backpressure());
+        assert!(io.is_write_backpressure());
         wait_ping_pending(&sink).await;
         sleep(Millis(INTERVAL.0 * 2)).await;
         assert!(sink.is_ping_pending());

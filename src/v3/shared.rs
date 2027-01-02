@@ -323,7 +323,7 @@ impl MqttShared {
             if !self.is_active() {
                 return false;
             }
-            if !self.io.is_wr_backpressure() {
+            if !self.io.is_write_backpressure() {
                 return true;
             }
             if !self.wait_write_ready().await {
@@ -346,7 +346,7 @@ impl MqttShared {
     /// Queued sends get send credit first. Does not check connection activity,
     /// exclude an outgoing stream, or reserve credit.
     pub(super) fn is_ready(&self) -> bool {
-        self.send_queue.borrow().is_empty() && self.credit() > 0 && !self.io.is_wr_backpressure()
+        self.send_queue.borrow().is_empty() && self.credit() > 0 && !self.io.is_write_backpressure()
     }
 
     /// Records that the application handler of the received DISCONNECT is called.
@@ -516,7 +516,7 @@ impl MqttShared {
     ///
     /// Returns `SendPacketError::Disconnected` when closed; does not check for an open stream.
     pub(super) async fn want_payload_stream(&self) -> Result<(), SendPacketError> {
-        if self.is_active() && (!self.io.is_wr_backpressure() || self.wait_write_ready().await) {
+        if self.is_active() && (!self.io.is_write_backpressure() || self.wait_write_ready().await) {
             Ok(())
         } else {
             Err(SendPacketError::Disconnected)
@@ -1165,7 +1165,7 @@ mod tests {
         let shared = MqttShared::new(io.get_ref(), codec::Codec::default(), true, Rc::default());
         shared.set_cap(1);
         io.encode_slice(&vec![0; 128 * 1024]).unwrap();
-        assert!(io.is_wr_backpressure());
+        assert!(io.is_write_backpressure());
         let mut readiness = pin!(shared.wait_publish_ready());
         assert!(lazy(|cx| readiness.as_mut().poll(cx).is_pending()).await);
         shared
