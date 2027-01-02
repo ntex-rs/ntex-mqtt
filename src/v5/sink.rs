@@ -1067,7 +1067,7 @@ mod tests {
     fn block_writes(client: &IoTest, io: &Io) {
         client.remote_buffer_cap(0);
         io.encode_slice(&vec![0u8; 128 * 1024]).unwrap();
-        assert!(io.is_wr_backpressure());
+        assert!(io.is_write_backpressure());
     }
 
     /// The write buffer drains, the backpressure flag stays set until the
@@ -1075,7 +1075,7 @@ mod tests {
     async fn unblock_writes(client: &IoTest, io: &Io) {
         client.remote_buffer_cap(1024 * 1024);
         io.write_ready().await.unwrap();
-        assert!(io.is_wr_backpressure());
+        assert!(io.is_write_backpressure());
     }
 
     /// Polls a pinned future once and reports whether it is still pending.
@@ -2243,7 +2243,7 @@ mod tests {
                 .await
                 .unwrap();
             assert!(lazy(|cx| io.poll_flush(cx, false).is_pending()).await);
-            assert!(io.is_wr_backpressure());
+            assert!(io.is_write_backpressure());
 
             let mut send = Box::pin(sink.publish("b").send_at_most_once(Bytes::new()));
             let mut stream = Box::pin(sink.publish("c").stream_at_most_once(2));
@@ -2559,7 +2559,7 @@ mod tests {
         let mut s6 = sub(6);
         assert!(is_pending(&mut s5).await);
         assert!(is_pending(&mut s6).await);
-        assert!(io.is_wr_backpressure());
+        assert!(io.is_write_backpressure());
         let mut s7 = sub(7);
         let mut u8 = unsub(8);
         assert!(is_pending(&mut s7).await);
@@ -2592,7 +2592,7 @@ mod tests {
         let mut s12 = sub(12);
         assert!(is_pending(&mut s10).await);
         assert!(is_pending(&mut s11).await);
-        assert!(io.is_wr_backpressure());
+        assert!(io.is_write_backpressure());
         assert!(is_pending(&mut s12).await);
         shared.close(None);
         client.remote_buffer_cap(1024);

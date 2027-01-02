@@ -223,7 +223,7 @@ mod tests {
             .send_at_most_once(Bytes::from(vec![0u8; 128 * 1024]))
             .await
             .unwrap();
-        assert!(io.is_wr_backpressure());
+        assert!(io.is_write_backpressure());
         assert!(!sink.is_ready());
         let mut rx = pin!(sink.ready());
         let mut rx2 = pin!(sink.ready());
@@ -243,7 +243,7 @@ mod tests {
 
         // the dispatcher clears the flag
         assert!(lazy(|cx| io.poll_flush(cx, false).is_ready()).await);
-        assert!(!io.is_wr_backpressure());
+        assert!(!io.is_write_backpressure());
         assert!(sink.is_ready());
         svc.call(Control::<bool>::wr(true)).await.unwrap();
         assert!(sink.is_ready());

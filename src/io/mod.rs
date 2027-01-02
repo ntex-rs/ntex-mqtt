@@ -1392,7 +1392,7 @@ where
                 Err(MqttProtocolError::ReadTimeout)
             }
             // backpressure can be released unnoticed while the service is paused
-            Timer::Write if !self.io.is_wr_backpressure() => {
+            Timer::Write if !self.io.is_write_backpressure() => {
                 self.timers.active = Timer::Stopped;
                 Ok(())
             }
@@ -5572,7 +5572,7 @@ mod tests {
         );
         io.encode(Bytes::from(vec![b'a'; 128 * 1024]), &ByteCodec)
             .unwrap();
-        assert!(io.is_wr_backpressure());
+        assert!(io.is_write_backpressure());
         ntex_util::future::lazy(|cx| dispatcher.inner.enter_backpressure(cx)).await;
         client.remote_buffer_cap(1024 * 1024);
         assert_eq!(timeout(Millis(5_000), dispatcher).await, Ok(Ok(())));
@@ -5743,12 +5743,12 @@ mod tests {
             .io
             .encode(Bytes::from(vec![b'a'; 65_536]), &ByteCodec)
             .unwrap();
-        assert!(inner.io.is_wr_backpressure());
+        assert!(inner.io.is_write_backpressure());
         inner.start_write_timer();
         assert_eq!(inner.timers.active, Timer::Write);
         client.remote_buffer_cap(1024 * 1024);
         inner.io.flush(true).await.unwrap();
-        assert!(!inner.io.is_wr_backpressure());
+        assert!(!inner.io.is_write_backpressure());
         assert_eq!(inner.handle_timeout(), Ok(()));
         assert_eq!(inner.timers.active, Timer::Stopped);
     }
@@ -5835,7 +5835,7 @@ mod tests {
         client.write(b"1");
         timeout(Millis(5_000), paused).await.unwrap().unwrap();
         assert!(inner.io.is_filter_paused());
-        assert!(inner.io.is_wr_backpressure());
+        assert!(inner.io.is_write_backpressure());
         assert_eq!(inner.handle_timeout(), Ok(()));
         assert_eq!(inner.timers.active, Timer::Stopped);
         gate.block_write(false);
