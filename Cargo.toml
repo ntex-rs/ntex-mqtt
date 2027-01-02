@@ -15,15 +15,15 @@ rust-version = "1.97"
 features = ["ntex-net/tokio"]
 
 [dependencies]
-ntex-bytes = "1.15"
+ntex-bytes = "1.18"
 ntex-codec = "2.0"
-ntex-error = "3.1"
+ntex-error = "3.2"
 ntex-io = "4.12"
 ntex-net = "4.16"
 ntex-service = "5.7"
 ntex-router = "2.3"
-ntex-rt = "4.9"
-ntex-util = "4.11"
+ntex-rt = "4.12"
+ntex-util = "4.12"
 
 bitflags = "2"
 log = "0.4"
@@ -32,9 +32,9 @@ serde = { version = "1", features = ["derive"] }
 thiserror = "2"
 
 [dev-dependencies]
-ntex = { version = "4.9.0", features = ["openssl"] }
-ntex-tls = "4.8.0"
-ntex-server = "4.6.0"
+ntex = { version = "4.13.0", features = ["openssl"] }
+ntex-tls = "4.13.0"
+ntex-server = "4.10.0"
 
 rand = "0.10"
 env_logger = "0.11"

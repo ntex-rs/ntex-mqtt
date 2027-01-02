@@ -55,7 +55,7 @@ fn cl_disconnect(reason_code: codec::DisconnectReasonCode) -> Packet {
 }
 
 /// Number of client-dispatcher scripts, including protocol failures and valid exchanges.
-const CASES: u8 = 29;
+const CASES: u8 = 30;
 
 /// Case of `client_case` that publishes to `a`, `a`, `b`, and `b` using topic aliases.
 const ALIAS_CASE: u8 = 7;
@@ -137,7 +137,7 @@ fn client_case(case: u8) -> (Vec<Out>, Vec<Packet>) {
             pkt.properties.topic_alias = Some(pid(3));
             (
                 vec![Out::Pkt(Encoded::Publish(pkt, None))],
-                vec![cl_disconnect(D::TopicAliasInvalid)],
+                vec![cl_disconnect(D::ProtocolError)],
             )
         }
         // the topic alias must not exceed the advertised maximum
@@ -311,6 +311,11 @@ fn client_case(case: u8) -> (Vec<Out>, Vec<Packet>) {
             vec![Out::Raw(b"\x30\x08\x00\x01a\x04\x01\x00\x01\x00")],
             vec![cl_disconnect(D::ProtocolError)],
         ),
+        // the topic alias must not exceed the advertised maximum without a topic either
+        28 => (
+            vec![alias("", 20, 1)],
+            vec![cl_disconnect(D::TopicAliasInvalid)],
+        ),
         // the client closes the connection without a response to DISCONNECT
         _ => (
             vec![Out::Pkt(Encoded::Packet(
@@ -455,7 +460,7 @@ async fn test_client_case_scripts_encode() {
 /// aliases, receive limits, and streaming rules.
 ///
 /// HOW:
-/// - Run all 29 scripted server cases, holding slow publishes behind a gate until the script
+/// - Run all 30 scripted server cases, holding slow publishes behind a gate until the script
 ///   ends or the connection closes.
 /// - Compare each case's response multiset, including the completion sentinel for nonterminal
 ///   cases, and assert the expected connection state.
@@ -664,7 +669,7 @@ fn server_case(case: u8) -> (bool, Vec<Out>, Vec<Packet>) {
             (
                 true,
                 vec![Out::Pkt(Encoded::Publish(pkt, None))],
-                vec![cl_disconnect(D::TopicAliasInvalid)],
+                vec![cl_disconnect(D::ProtocolError)],
             )
         }
         // topic aliases are recorded, resolved and re-assigned
@@ -867,6 +872,12 @@ fn server_case(case: u8) -> (bool, Vec<Out>, Vec<Packet>) {
             vec![Out::Raw(b"\x30\x07\x00\x01a\x03\x23\x00\x00")],
             vec![cl_disconnect(D::TopicAliasInvalid)],
         ),
+        // the topic alias must not exceed the advertised maximum without a topic either
+        26 => (
+            true,
+            vec![alias("", 6, 1)],
+            vec![cl_disconnect(D::TopicAliasInvalid)],
+        ),
         // the session expiry interval must not be set in DISCONNECT if it was
         // zero in CONNECT
         _ => (
@@ -886,7 +897,7 @@ fn server_case(case: u8) -> (bool, Vec<Out>, Vec<Packet>) {
 /// protocol rules and advertised capabilities.
 ///
 /// HOW:
-/// - Run 27 packet scripts against ordinary or capability-restricted servers with slow
+/// - Run 28 packet scripts against ordinary or capability-restricted servers with slow
 ///   handlers for identifier-collision cases.
 /// - Compare each response multiset for validation errors, alias resolution, duplicate
 ///   identifiers, streaming, and session-expiry checks.
@@ -939,7 +950,7 @@ async fn test_server_dispatcher() {
     };
     let (srv, strict_srv) = (build(false), build(true));
 
-    for case in 0..27u8 {
+    for case in 0..28u8 {
         let (strict, script, expected) = server_case(case);
         let terminal = is_terminal(&expected);
         let (io, codec) = handshake(if strict { &strict_srv } else { &srv }).await;

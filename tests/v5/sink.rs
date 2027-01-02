@@ -734,6 +734,159 @@ async fn test_client_sink_topic_alias_max() {
     );
 }
 
+/// STATEMENT: A publish with only a topic alias fails if no publish has set the alias on this
+/// connection, and the connection stays open.
+///
+/// HOW:
+/// - Connect to a server that accepts aliases up to `70` and packets up to `64` bytes, and
+///   records received topics.
+/// - Send alias `1` alone before it is set, and after a publish that sets it is rejected as too
+///   big. Expect `UnknownTopicAlias` and unchanged send credit.
+/// - Set alias `65` with a streamed publish, and check that alias `1` still fails.
+/// - Set alias `1`. Check that both work alone, while their neighbours `2` and `66` still fail.
+/// - Check that alias `1` is unknown to a second connection, and that the server gets every
+///   successful publish.
+#[ntex::test]
+async fn test_client_sink_unknown_topic_alias() {
+    let log = Arc::new(Mutex::new(Vec::new()));
+    let log2 = log.clone();
+
+    let srv = server::TestServerBuilder::new(async move |_| {
+        let log = log2.clone();
+        MqttServer::new(async move |p: Publish| {
+            log.lock().unwrap().push(p.publish_topic().to_owned());
+            p.read_all().await.unwrap();
+            Ok::<_, TestError>(p.ack())
+        })
+        .build(connect)
+    })
+    .config(
+        SharedCfg::new("MQTT").add(
+            MqttServiceConfig::new()
+                .set_max_topic_alias(70)
+                .set_max_size(64),
+        ),
+    )
+    .start();
+
+    let client = connect_client(srv.addr()).await;
+    let sink = client.sink();
+    rt::spawn(client.start_default());
+
+    let publish = |topic: &'static str, alias| {
+        sink.publish(topic)
+            .properties(|props| props.topic_alias = Some(pid(alias)))
+    };
+    let payload = Bytes::from_static(b"data");
+    let credit = sink.credit();
+    let err = error::SendPacketError::Encode(error::EncodeError::UnknownTopicAlias);
+
+    let res = publish("", 1).send_at_most_once(payload.clone()).await;
+    assert_eq!(res, Err(err));
+
+    // the publish that sets the alias is not sent
+    let res = publish("a", 1)
+        .send_at_least_once(Bytes::from(vec![0; 64]))
+        .await;
+    assert_eq!(
+        res.unwrap_err(),
+        error::SendPacketError::Encode(error::EncodeError::OverMaxPacketSize)
+    );
+    let res = publish("", 1).send_at_least_once(payload.clone()).await;
+    assert_eq!(res.unwrap_err(), err);
+    assert_eq!(sink.credit(), credit);
+
+    let stream = publish("b", 65).stream_at_most_once(4).await.unwrap();
+    stream.send(payload.clone()).await.unwrap();
+    let res = publish("", 1).send_at_most_once(payload.clone()).await;
+    assert_eq!(res, Err(err));
+    for (topic, alias) in [("a", 1), ("", 1), ("", 65)] {
+        publish(topic, alias)
+            .send_at_least_once(payload.clone())
+            .await
+            .unwrap();
+    }
+    for alias in [2, 66] {
+        let res = publish("", alias).send_at_most_once(payload.clone()).await;
+        assert_eq!(res, Err(err), "alias: {alias}");
+    }
+
+    let client = connect_client(srv.addr()).await;
+    let sink2 = client.sink();
+    rt::spawn(client.start_default());
+    let res = sink2
+        .publish("")
+        .properties(|props| props.topic_alias = Some(pid(1)))
+        .send_at_most_once(payload.clone())
+        .await;
+    assert_eq!(res, Err(err));
+
+    for (sink, topic) in [(&sink, "c"), (&sink2, "d")] {
+        sink.publish(topic)
+            .send_at_least_once(payload.clone())
+            .await
+            .unwrap();
+    }
+    assert_eq!(*log.lock().unwrap(), ["b", "a", "a", "b", "c", "d"]);
+}
+
+/// STATEMENT: A topic alias is not usable alone while the publish that sets it waits for send
+/// credit, so a later `QoS 0` publish does not reach the peer before it.
+///
+/// HOW:
+/// - Connect to a server that allows one publish in flight, and keep it in flight with a gate.
+/// - Queue a QoS 1 publish that sets alias `1`, then send the alias alone with `QoS 0` and
+///   expect `UnknownTopicAlias`.
+/// - Open the gate, wait for the queued publish, and check that the alias alone is delivered.
+#[ntex::test]
+async fn test_client_sink_topic_alias_waits_for_credit() {
+    let log = Arc::new(Mutex::new(Vec::new()));
+    let gate = Arc::new(AtomicBool::new(false));
+    let (log2, gate2) = (log.clone(), gate.clone());
+
+    let srv = server::TestServerBuilder::new(async move |_| {
+        let (log, gate) = (log2.clone(), gate2.clone());
+        MqttServer::new(async move |p: Publish| {
+            log.lock().unwrap().push(p.publish_topic().to_owned());
+            wait_until(|| gate.load(Relaxed)).await;
+            Ok::<_, TestError>(p.ack())
+        })
+        .build(connect)
+    })
+    .config(SharedCfg::new("MQTT").add(MqttServiceConfig::new().set_max_receive(1)))
+    .start();
+
+    let client = connect_client(srv.addr()).await;
+    let sink = client.sink();
+    rt::spawn(client.start_default());
+
+    let publish = |topic: &'static str| {
+        sink.publish(topic)
+            .properties(|props| props.topic_alias = Some(pid(1)))
+    };
+
+    let first = rt::spawn(sink.publish("first").send_at_least_once(Bytes::new()));
+    wait_until(|| sink.credit() == 0).await;
+
+    let set = publish("a").send_at_least_once(Bytes::new());
+    let (set, ()) = join(set, async {
+        let res = publish("").send_at_most_once(Bytes::new()).await;
+        assert_eq!(
+            res,
+            Err(error::SendPacketError::Encode(
+                error::EncodeError::UnknownTopicAlias
+            ))
+        );
+        gate.store(true, Relaxed);
+    })
+    .await;
+    set.unwrap();
+    first.await.unwrap().unwrap();
+
+    publish("").send_at_least_once(Bytes::new()).await.unwrap();
+    assert_eq!(*log.lock().unwrap(), ["first", "a", "a"]);
+}
+
 /// STATEMENT: The client sink does not send a publish above the maximum QoS from `CONNACK`, or a
 /// retained publish if the server does not support them. Only that publish fails.
 ///

@@ -33,6 +33,13 @@
   connection. A larger alias is removed if the topic is present, otherwise sending
   fails with the new `EncodeError::OverMaxTopicAlias` [MQTT-3.3.2-9, MQTT-3.3.2-11]
 
+* v5: Sending a publish with an empty topic and an alias that is not set on this
+  connection fails with the new `EncodeError::UnknownTopicAlias`. Previously it was
+  sent and the peer closed the connection
+
+* v5: `DISCONNECT` for an unknown topic alias uses `0x82` (protocol error), previously
+  it was `0x94` (MQTT 5.0, 3.3.4)
+
 * v3, v5: Packets received before the connection closed are no longer dropped if reading
   is paused, for example by `set_max_queue`. The service has the io shutdown timeout to
   become ready for each of them. Publishes are handled according to
